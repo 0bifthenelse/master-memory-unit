@@ -1,0 +1,220 @@
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PathError {
+    #[error("path is empty")]
+    Empty,
+    #[error("path component contains invalid UTF-8")]
+    InvalidUtf8,
+    #[error("path component is a dot path segment")]
+    DotComponent,
+    #[error("path contains a traversal segment")]
+    Traversal,
+    #[error("path is absolute or names a root/prefix")]
+    AbsoluteNamespace,
+    #[error("directory name '{0}' is not lowercase ascii [a-z0-9_]")]
+    InvalidDirName(String),
+    #[error("file name '{0}' is not uppercase ascii [A-Z0-9_] and extensionless")]
+    InvalidFileName(String),
+    #[error("path contains a control character")]
+    ControlCharacter,
+    #[error("resolved path escapes the confinement root")]
+    Escape,
+}
+
+pub fn is_valid_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub fn is_valid_file_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub fn normalize_segment(raw: &str) -> String {
+    raw.trim()
+        .chars()
+        .map(|c| if c == ' ' || c == '-' { '_' } else { c })
+        .collect()
+}
+
+/// Validates a canonical relative path made of directory components plus a
+/// final file component. Does not touch the filesystem.
+pub fn validate_relative_path(rel: &Path, final_is_file: bool) -> Result<(), PathError> {
+    let mut components: Vec<Component> = rel.components().collect();
+    if components.is_empty() {
+        return Err(PathError::Empty);
+    }
+
+    for component in &components {
+        match component {
+            Component::Normal(os) => {
+                let s = os.to_str().ok_or(PathError::InvalidUtf8)?;
+                if s.chars().any(|c| c.is_control()) {
+                    return Err(PathError::ControlCharacter);
+                }
+                if s.starts_with('.') {
+                    return Err(PathError::DotComponent);
+                }
+            }
+            Component::CurDir | Component::ParentDir => return Err(PathError::Traversal),
+            Component::RootDir | Component::Prefix(_) => return Err(PathError::AbsoluteNamespace),
+        }
+    }
+
+    let last = components.pop().unwrap();
+    let last_name = match last {
+        Component::Normal(os) => os.to_str().ok_or(PathError::InvalidUtf8)?,
+        _ => return Err(PathError::AbsoluteNamespace),
+    };
+
+    if final_is_file {
+        if !is_valid_file_name(last_name) {
+            return Err(PathError::InvalidFileName(last_name.to_string()));
+        }
+    } else if !is_valid_dir_name(last_name) {
+        return Err(PathError::InvalidDirName(last_name.to_string()));
+    }
+
+    for component in components {
+        if let Component::Normal(os) = component {
+            let s = os.to_str().ok_or(PathError::InvalidUtf8)?;
+            if !is_valid_dir_name(s) {
+                return Err(PathError::InvalidDirName(s.to_string()));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Confines `candidate` (already joined onto `root`) to live beneath `root`
+/// after canonicalization, rejecting symlink escapes. `root` must exist.
+pub fn confine_to_root(root: &Path, candidate: &Path) -> Result<PathBuf, PathError> {
+    let root_canon = std::fs::canonicalize(root).map_err(|_| PathError::Escape)?;
+
+    let mut existing = candidate;
+    let mut trailing: Vec<&std::ffi::OsStr> = Vec::new();
+    let resolved_existing = loop {
+        match std::fs::canonicalize(existing) {
+            Ok(p) => break p,
+            Err(_) => {
+                let file_name = existing.file_name().ok_or(PathError::Escape)?;
+                trailing.push(file_name);
+                match existing.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => existing = p,
+                    _ => break root_canon.clone(),
+                }
+            }
+        }
+    };
+
+    if !resolved_existing.starts_with(&root_canon) {
+        return Err(PathError::Escape);
+    }
+
+    let mut full = resolved_existing;
+    for segment in trailing.into_iter().rev() {
+        full.push(segment);
+    }
+
+    if !full.starts_with(&root_canon) {
+        return Err(PathError::Escape);
+    }
+
+    Ok(full)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accepts_valid_namespace_and_file() {
+        let rel = Path::new("blockchain/security/audit/REENTRANCY");
+        assert!(validate_relative_path(rel, true).is_ok());
+    }
+
+    #[test]
+    fn rejects_uppercase_directory() {
+        let rel = Path::new("Blockchain/audit/REENTRANCY");
+        assert_eq!(
+            validate_relative_path(rel, true),
+            Err(PathError::InvalidDirName("Blockchain".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_lowercase_file() {
+        let rel = Path::new("blockchain/audit/reentrancy");
+        assert_eq!(
+            validate_relative_path(rel, true),
+            Err(PathError::InvalidFileName("reentrancy".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_extension() {
+        let rel = Path::new("blockchain/audit/REENTRANCY.txt");
+        assert_eq!(
+            validate_relative_path(rel, true),
+            Err(PathError::InvalidFileName("REENTRANCY.txt".to_string()))
+        );
+    }
+
+    #[test]
+    fn rejects_traversal() {
+        let rel = Path::new("blockchain/../etc/PASSWD");
+        assert_eq!(validate_relative_path(rel, true), Err(PathError::Traversal));
+    }
+
+    #[test]
+    fn rejects_dot_component() {
+        let rel = Path::new("blockchain/.hidden/RECORD");
+        assert_eq!(
+            validate_relative_path(rel, true),
+            Err(PathError::DotComponent)
+        );
+    }
+
+    #[test]
+    fn rejects_absolute() {
+        let rel = Path::new("/etc/PASSWD");
+        assert_eq!(
+            validate_relative_path(rel, true),
+            Err(PathError::AbsoluteNamespace)
+        );
+    }
+
+    #[test]
+    fn confinement_allows_path_inside_root() {
+        let dir = std::env::temp_dir().join(format!("mmu_paths_test_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("a")).unwrap();
+        let candidate = dir.join("a").join("b.txt");
+        let resolved = confine_to_root(&dir, &candidate).unwrap();
+        assert!(resolved.starts_with(std::fs::canonicalize(&dir).unwrap()));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn confinement_rejects_symlink_escape() {
+        let dir =
+            std::env::temp_dir().join(format!("mmu_paths_test_escape_{}", std::process::id()));
+        let outside =
+            std::env::temp_dir().join(format!("mmu_paths_outside_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let link = dir.join("escape");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let candidate = link.join("SECRET");
+        let result = confine_to_root(&dir, &candidate);
+        assert_eq!(result, Err(PathError::Escape));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outside).ok();
+    }
+}

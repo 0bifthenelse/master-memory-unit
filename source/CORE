@@ -1,0 +1,62 @@
+pub mod activity;
+pub mod activity_bus;
+pub mod context;
+pub mod index;
+pub mod journal;
+pub mod leak_audit;
+pub mod locks;
+pub mod markdown;
+pub mod path_policy;
+pub mod paths;
+pub mod persistent;
+pub mod prompt_exec;
+pub mod prompt_grammar;
+pub mod record;
+pub mod search;
+pub mod short_memory;
+pub mod tui;
+pub mod tui_state;
+pub mod validation;
+pub mod watcher;
+
+pub use activity::{
+    supports_true_color, ActivityConfig, ActivityEvent, ActivityEventType, ActivityIndicator,
+    ActivityPath, ActivitySource, BlinkPhase, DeploymentAnimator, DeploymentFrame,
+    DeploymentIntensity, DeploymentStage, OpIdGen, RecentActivityTracker, RootActivityTracker,
+    ACTIVITY_ORANGE_ANSI_256, ACTIVITY_ORANGE_DIM_ANSI_256, ACTIVITY_ORANGE_RGB,
+};
+pub use activity_bus::{ActivityPublisher, ActivityScope, ActivitySubscriber, ActivityWireEvent};
+pub use context::{build_context_pack, compute_cache_key, ContextChunk, ContextPack};
+pub use index::{regenerate_index, update_index_and_ancestors, EntryKind, IndexEntry, IndexFile};
+pub use journal::{append_journal_entry, history_for_path, read_journal, JournalEntry};
+pub use leak_audit::{default_risk_dirs, scan_default_risk_dirs, scan_for_leaks, LeakHit};
+pub use locks::{recover_abandoned_locks, RecordLock};
+pub use markdown::{markdown_to_html, HEADING_VERTICAL_MARGIN_PX};
+pub use path_policy::{
+    default_skip_top_level_dirs, is_top_level_reserved_dir, PathClassification, PathPolicy,
+    PathPolicyError,
+};
+pub use paths::{
+    confine_to_root, is_valid_dir_name, is_valid_file_name, validate_relative_path, PathError,
+};
+pub use persistent::{atomic_write_bytes, FileMetadata, MemoryStore, StoreError};
+pub use prompt_exec::{execute_command, PromptResponse, SearchHitView};
+pub use prompt_grammar::{parse_prompt_line, PromptCommand};
+pub use record::{MemoryRecord, RecordError};
+pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults};
+pub use short_memory::{
+    lock_key, meta_key, pack_key, result_key, session_key, short_key, ShortEntry, ShortEntryType,
+    ShortMemoryClient, ShortMemoryStats,
+};
+pub use tui::{
+    format_detail, help_text, truncate_name, CenteredTreeLayout, ConnectorSegment, DisplayNode,
+    DisplayTopology, InspectorFacts, MapViewport, NodeDeployment, PlacedNode, Side, SideSlice,
+    SideViewport, TuiApp, TuiConfig,
+};
+pub use tui_state::{TreeEntry, TreeEntryKind, TuiState};
+pub use validation::{
+    normalize_human_readable, validate_human_readable, validate_record_fields, NormalizationError,
+    NormalizedText, ValidationError, RULE_EM_DASH_BANNED, RULE_UNSAFE_TECHNICAL_EM_DASH,
+    RULE_UPPERCASE_REQUIRED,
+};
+pub use watcher::{EventDebouncer, FsEvent, MemoryWatcher, WatcherReducer};

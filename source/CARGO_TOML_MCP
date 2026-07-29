@@ -1,0 +1,13 @@
+[package]
+name = "mmu_mcp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "master_memory_unit"
+path = "src/main.rs"
+
+[dependencies]
+mmu_core = { path = "../mmu_core" }
+serde_json = { workspace = true }
+sha2 = { workspace = true }

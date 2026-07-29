@@ -1,0 +1,374 @@
+import QtQuick 6.0
+import QtQuick.Window 6.0
+import QtQuick.Controls 6.0
+import MemoryModel 1.0
+
+// ──────────────────────────────────────────────────────────────────────────
+//  Main window — radial brain visualization of the Master Memory Unit.
+// ──────────────────────────────────────────────────────────────────────────
+
+ApplicationWindow {
+    id: window
+    visible: true
+    color: theme.bgDeep
+    title: "MMU·CORTEX"
+
+    // ── Memory Model ──────────────────────────────────────────────────────
+    MemoryModel {
+        id: memoryModel
+    }
+
+    // ── Theme ─────────────────────────────────────────────────────────────
+    property QtObject theme: Theme {}
+
+    // ── State ─────────────────────────────────────────────────────────────
+    property var categories: []
+    /// Dictionary: categoryPath → array of entry objects
+    property var categoryEntries: ({})
+    property string selectedPath: ""
+    property string currentContainer: ""
+    property int treeRevision: 0
+    property bool inspectVisible: true
+    property bool filterActive: false
+    property string filterText: ""
+    property int activeSpokeIndex: -1
+
+    // ── Geometry helpers ──────────────────────────────────────────────────
+    property real centerX: width / 2
+    property real centerY: (height - statusBar.height) / 2
+    property real spokeRadius: Math.min(width, height - statusBar.height) * 0.38
+
+    // 8 angles clockwise from top — dynamically computed for any count
+    function computeAngles(count) {
+        var a = [];
+        if (count <= 0) return a;
+        var step = 360.0 / count;
+        for (var i = 0; i < count; i++) {
+            a.push(i * step);
+        }
+        return a;
+    }
+    property var angles: computeAngles(categories.length)
+
+    function angleToPoint(angleDeg, radius) {
+        var rad = angleDeg * Math.PI / 180;
+        return Qt.point(
+            centerX + radius * Math.sin(rad),
+            centerY - radius * Math.cos(rad)
+        );
+    }
+
+    /// Compute the anchor point for a category group (at spoke radius).
+    function categoryAnchor(index) {
+        if (index < 0 || index >= angles.length) return Qt.point(centerX, centerY);
+        return angleToPoint(angles[index], spokeRadius);
+    }
+
+    /// Compute the anchor point for the adjacent hex group on the radius ring.
+    function hexAnchor(index) {
+        if (index < 0 || index >= angles.length) return Qt.point(centerX, centerY);
+        return angleToPoint(angles[index], spokeRadius * 0.85);
+    }
+
+    // ── Initial data load ─────────────────────────────────────────────────
+    Component.onCompleted: {
+        memoryModel.load_root();
+        categories = memoryModel.top_level_categories();
+        for (var i = 0; i < categories.length; i++) {
+            var p = categories[i].path;
+            categoryEntries[p] = memoryModel.entries_for_category(p);
+        }
+        // Select first entry
+        if (categories.length > 0) {
+            var firstPath = categories[0].path;
+            memoryModel.select_node(firstPath);
+            selectedPath = firstPath;
+        }
+        // Sync stats
+        memoryModel.drain_activity();
+    }
+
+    // ── Tree change handler ───────────────────────────────────────────────
+    Connections {
+        target: memoryModel
+        function on_tree_changed() {
+            treeRevision++;
+            categories = memoryModel.top_level_categories();
+            var newEntries = {};
+            for (var i = 0; i < categories.length; i++) {
+                var p = categories[i].path;
+                newEntries[p] = memoryModel.entries_for_category(p);
+            }
+            categoryEntries = newEntries;
+            // Restore selection if possible
+            if (selectedPath) {
+                var found = false;
+                for (var cat in newEntries) {
+                    for (var j = 0; j < newEntries[cat].length; j++) {
+                        if (newEntries[cat][j].path === selectedPath) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if (found) break;
+                }
+                if (!found) selectedPath = "";
+            }
+        }
+
+        function on_selected_path_changed(path) {
+            selectedPath = path;
+            // Also update container path
+            var parts = path.split('/');
+            if (parts.length > 0 && path.length > 0) {
+                currentContainer = parts[0];
+            } else {
+                currentContainer = "";
+            }
+            // Determine which category this path belongs to for spoke highlighting
+            var topLevel = path.split('/')[0];
+            for (var i = 0; i < categories.length; i++) {
+                if (categories[i].path === topLevel) {
+                    activeSpokeIndex = i;
+                    return;
+                }
+            }
+            activeSpokeIndex = -1;
+        }
+
+        function on_activity_event(actPath, eventType, timestampMs) {
+            // Determine which spoke to animate
+            var topLevel = actPath.split('/')[0];
+            for (var i = 0; i < categories.length; i++) {
+                if (categories[i].name === topLevel) {
+                    // Trigger spoke animation
+                    var spokeItem = spokeRepeater.itemAt(i);
+                    if (spokeItem) spokeItem.triggerActivity();
+                    break;
+                }
+            }
+            // Pulse the face
+            rootHub.externalActivityPulse();
+        }
+
+        function on_stats_changed() {
+            // Update properties
+            statusBar.currentPath = selectedPath ? "/master/memory/" + selectedPath : "/master/memory";
+        }
+    }
+
+    // ── Activity drain timer ──────────────────────────────────────────────
+    Timer {
+        interval: 100
+        running: true
+        repeat: true
+        onTriggered: {
+            var count = memoryModel.drain_activity();
+            if (memoryModel.needs_refresh) {
+                refreshTimer.start();
+            }
+        }
+    }
+
+    Timer {
+        id: refreshTimer
+        interval: 500
+        repeat: false
+        running: false
+        onTriggered: {
+            memoryModel.refresh();
+        }
+    }
+
+    // ── Keyboard shortcuts ────────────────────────────────────────────────
+    Shortcut { sequence: "j"; onActivated: { memoryModel.move_down(); } }
+    Shortcut { sequence: "Down"; onActivated: { memoryModel.move_down(); } }
+    Shortcut { sequence: "k"; onActivated: { memoryModel.move_up(); } }
+    Shortcut { sequence: "Up"; onActivated: { memoryModel.move_up(); } }
+    Shortcut {
+        sequence: "Return"
+        onActivated: {
+            if (selectedPath) memoryModel.toggle_expand(selectedPath);
+        }
+    }
+    Shortcut {
+        sequence: "d"
+        onActivated: { inspectVisible = !inspectVisible; }
+    }
+    Shortcut {
+        sequence: "/"
+        onActivated: {
+            filterActive = !filterActive;
+            if (filterActive) {
+                filterInput.forceActiveFocus();
+            }
+        }
+    }
+    Shortcut { sequence: "r"; onActivated: { memoryModel.refresh(); } }
+    Shortcut { sequence: "q"; onActivated: Qt.quit(); }
+    Shortcut { sequence: "Escape"; onActivated: Qt.quit(); }
+
+    // ── Filter input (hidden, focused on "/") ─────────────────────────────
+    TextInput {
+        id: filterInput
+        visible: false
+        focus: false
+        onTextChanged: {
+            filterText = text;
+            memoryModel.filter(text);
+        }
+    }
+
+    // ── Background layer ──────────────────────────────────────────────────
+    Rectangle {
+        anchors.fill: parent
+        color: theme.bgDeep
+    }
+
+    // ── Spokes ────────────────────────────────────────────────────────────
+    Item {
+        id: spokesLayer
+        anchors.fill: parent
+
+        Repeater {
+            id: spokeRepeater
+            model: categories.length
+
+            Spoke {
+                width: spokesLayer.width
+                height: spokesLayer.height
+                startPos: Qt.point(window.centerX, window.centerY)
+                endPos: window.categoryAnchor(index)
+                theme: window.theme
+                active: index === window.activeSpokeIndex
+                z: 1
+            }
+        }
+    }
+
+    // ── Categories (perimeter groups) ─────────────────────────────────────
+    Repeater {
+        id: categoryRepeater
+        model: categories
+
+        CategoryGroup {
+            category: modelData
+            entries: window.categoryEntries[modelData.path] || []
+            theme: window.theme
+            isHighlighted: modelData.path === window.currentContainer
+            selectedEntryPath: window.selectedPath
+
+            // Position at spoke endpoint
+            x: window.categoryAnchor(index).x - width / 2
+            y: window.categoryAnchor(index).y
+
+            // Offset so group is positioned toward the outside
+            transformOrigin: Item.Center
+
+            onEntryClicked: function(path) {
+                memoryModel.select_node(path);
+            }
+            onEntryDoubleClicked: function(path) {
+                memoryModel.toggle_expand(path);
+            }
+
+            z: 2
+        }
+    }
+
+    // ── Root Hub (center face) ────────────────────────────────────────────
+    RootHub {
+        id: rootHub
+        x: centerX - width / 2
+        y: centerY - height / 2
+        theme: window.theme
+        statsText: {
+            var m = memoryModel.totalMemories || 0;
+            var b = memoryModel.totalBytes || 0;
+            var d = memoryModel.totalDirs || 0;
+            return d + " dirs · " + formatBytes(b) + " · " + m + " records";
+        }
+        z: 3
+    }
+
+    // ── Inspect Panel (lower left) ────────────────────────────────────────
+    InspectPanel {
+        id: inspectPanel
+        x: 12
+        y: window.height - statusBar.height - height - 12
+        theme: window.theme
+        visiblePanel: window.inspectVisible
+        selectedPath: window.selectedPath ? "/master/memory/" + window.selectedPath : ""
+        entryDetail: computeEntryDetail()
+        z: 4
+    }
+
+    // ── Pressure Panel (lower right) ──────────────────────────────────────
+    PressurePanel {
+        id: pressurePanel
+        x: window.width - width - 12
+        y: window.height - statusBar.height - height - 12
+        theme: window.theme
+        activeCount: memoryModel.activeCount || 0
+        totalEntries: memoryModel.visibleCount || 0
+        // Compute rough pressure metrics from active/total ratio
+        workingPct: computeWorkingPct()
+        episodicPct: computeEpisodicPct()
+        coldPct: computeColdPct()
+        gcStatus: "idle"
+        z: 4
+    }
+
+    // ── Status Bar (bottom) ───────────────────────────────────────────────
+    StatusBar {
+        id: statusBar
+        anchors.bottom: parent.bottom
+        anchors.left: parent.left
+        anchors.right: parent.right
+        theme: window.theme
+        mode: window.filterActive ? "FILTER" : "NORMAL"
+        filterActive: window.filterActive
+        currentPath: window.selectedPath ? "/master/memory/" + window.selectedPath : "/master/memory"
+        z: 5
+    }
+
+    // ── Helper functions ──────────────────────────────────────────────────
+
+    function formatBytes(bytes) {
+        if (bytes === 0) return "0";
+        var K = 1024, M = 1024*1024, G = 1024*1024*1024;
+        if (bytes < K) return bytes + "B";
+        if (bytes < M) { var v = bytes / K; return v < 10 ? v.toFixed(1) + "K" : Math.round(v) + "K"; }
+        if (bytes < G) { var v = bytes / M; return v < 10 ? v.toFixed(1) + "M" : Math.round(v) + "M"; }
+        var v = bytes / G; return v < 10 ? v.toFixed(1) + "G" : Math.round(v) + "G";
+    }
+
+    function computeEntryDetail() {
+        if (!selectedPath || !categoryEntries) return {};
+        for (var cat in categoryEntries) {
+            var entries = categoryEntries[cat];
+            for (var i = 0; i < entries.length; i++) {
+                if (entries[i].path === selectedPath) return entries[i];
+            }
+        }
+        return {};
+    }
+
+    function computeWorkingPct() {
+        if (!memoryModel.visibleCount || memoryModel.visibleCount === 0) return 57;
+        var active = memoryModel.activeCount || 0;
+        var total = memoryModel.visibleCount || 1;
+        return Math.min(100, Math.round(active / total * 100));
+    }
+
+    function computeEpisodicPct() {
+        var wp = computeWorkingPct();
+        return Math.round((100 - wp) * 0.6);
+    }
+
+    function computeColdPct() {
+        var wp = computeWorkingPct();
+        var ep = computeEpisodicPct();
+        return Math.max(0, 100 - wp - ep);
+    }
+}

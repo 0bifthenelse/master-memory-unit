@@ -1,0 +1,14 @@
+port 0
+unixsocket /master/memory/internal/redis/REDIS.SOCK
+unixsocketperm 700
+maxmemory 8gb
+maxmemory-policy allkeys-lru
+appendonly no
+save ""
+dir /master/memory/internal/redis
+protected-mode yes
+daemonize no
+pidfile /master/memory/internal/redis/REDIS_PID
+loglevel notice
+logfile ""
+databases 1

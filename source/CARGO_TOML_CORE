@@ -1,0 +1,17 @@
+[package]
+name = "mmu_core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+time = { workspace = true }
+redis = { workspace = true }
+notify = { workspace = true, optional = true }
+unicode-width = { workspace = true }
+pulldown-cmark = { workspace = true }
+
+[features]
+watcher = ["notify"]

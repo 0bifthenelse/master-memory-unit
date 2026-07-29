@@ -1,0 +1,13 @@
+[package]
+name = "mmu_short_mcp"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "master_short_memory_unit"
+path = "src/main.rs"
+
+[dependencies]
+mmu_core = { path = "../mmu_core" }
+serde_json = { workspace = true }
+redis = { workspace = true }

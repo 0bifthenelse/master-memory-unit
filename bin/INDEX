@@ -1,0 +1,10 @@
+LAST_READ=NEVER
+LAST_WRITE=2026-07-26T06:20:00Z
+REVISION=00000003
+TYPE=BIN_INDEX
+PATH=unit/bin
+ENTRIES_BEGIN
+MASTER_MEMORY_UNIT master-memory-unit MCP server, stdio JSON-RPC 2.0, full memory_* tool set (complete)
+MASTER_SHORT_MEMORY_UNIT master-short-memory-unit MCP server, stdio JSON-RPC 2.0 (partial tool set, task in progress)
+MEMORY_UNIT direct-access binary: TUI, deterministic prompt, one-shot ask (skeleton, not yet functional)
+ENTRIES_END

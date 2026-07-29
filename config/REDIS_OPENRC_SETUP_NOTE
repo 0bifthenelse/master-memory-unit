@@ -1,0 +1,28 @@
+Not memory-bearing content — operational note for Admin, not a canonical
+source file. Records the minimal sudo commands needed to install the
+dedicated master-short-memory-unit Redis instance as a Gentoo OpenRC
+service (task #12's remaining piece). Not yet run: creating a system
+service requires root, which this agent does not use without explicit
+permission per MASTER.md.
+
+For this session, the dedicated instance was instead started as a plain
+background user process:
+  redis-server /master/memory/unit/config/REDIS_CONF --daemonize yes
+This is NOT persistent across reboots and is NOT a system service.
+
+To make it a real OpenRC service (requires Admin's explicit go-ahead):
+
+  sudo install -m 0644 /master/memory/unit/config/REDIS_CONF /etc/redis/mmu_redis.conf
+  sudo rc-service redis status   # confirm this does not collide with the existing default redis instance
+  # Create a dedicated init script (copy of /etc/init.d/redis with
+  # REDIS_CONF/pidfile/RC_SVCNAME adjusted to the mmu instance), e.g.:
+  sudo cp /etc/init.d/redis /etc/init.d/mmu_redis
+  sudo sed -i 's#REDIS_CONF:=/etc/redis/redis.conf#REDIS_CONF:=/etc/redis/mmu_redis.conf#' /etc/init.d/mmu_redis
+  sudo rc-update add mmu_redis default
+  sudo rc-service mmu_redis start
+
+Per INPUT: "Do not create permanent OpenRC services for MCP binaries when
+Pi can launch them over stdio" — this note applies ONLY to the Redis
+instance itself, not to MASTER_MEMORY_UNIT / MASTER_SHORT_MEMORY_UNIT,
+which Pi launches directly via mcp.json's stdio command/args (already
+configured, no OpenRC service needed for those two binaries).
