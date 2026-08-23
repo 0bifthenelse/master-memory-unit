@@ -45,6 +45,10 @@ static GLOBAL_FILESYSTEM_RX: OnceLock<std::sync::Mutex<mpsc::Receiver<()>>> = On
 /// bounded commands and drain immutable results.
 static RECONCILE_TX: OnceLock<mpsc::SyncSender<ReconcileCommand>> = OnceLock::new();
 static RECONCILE_RX: OnceLock<std::sync::Mutex<mpsc::Receiver<TreeChangeSet>>> = OnceLock::new();
+/// Emitted once, after the first successful reconciliation signal has armed
+/// the QML headless capture timer. This keeps readiness tied to an actually
+/// usable event-loop state rather than Rust startup.
+static QT_READY_REPORTED: AtomicBool = AtomicBool::new(false);
 
 // ── Role constants ───────────────────────────────────────────────────────
 
@@ -439,7 +443,10 @@ struct ReconcileDiagnostics {
     gui_over_budget: bool,
 }
 
-struct ReconciliationController { worker: Option<JoinHandle<()>> }
+struct ReconciliationController {
+    worker: Option<JoinHandle<()>>,
+    shutdown: Arc<AtomicBool>,
+}
 
 fn entry_fingerprint(entry: &TreeEntry) -> String {
     format!("{}|{}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}", entry.path, entry.name,
@@ -501,9 +508,16 @@ fn spawn_reconciliation_worker() -> ReconciliationController {
     let (result_tx, result_rx) = mpsc::channel::<TreeChangeSet>();
     let _ = RECONCILE_TX.set(command_tx);
     let _ = RECONCILE_RX.set(std::sync::Mutex::new(result_rx));
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let worker_shutdown = Arc::clone(&shutdown);
     let worker = thread::Builder::new().name("mmu-reconciliation".to_string()).spawn(move || {
         let mut baseline = TreeSnapshot::default();
-        while let Ok(command) = command_rx.recv() {
+        while !worker_shutdown.load(Ordering::Acquire) {
+            let command = match command_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            };
             let (generation, mutation_error) = match command {
                 ReconcileCommand::Shutdown => break,
                 ReconcileCommand::Request { generation, reason } => { let _ = reason; (generation, None) }
@@ -515,6 +529,7 @@ fn spawn_reconciliation_worker() -> ReconciliationController {
                     (generation, error)
                 }
             };
+            if worker_shutdown.load(Ordering::Acquire) { break; }
             let scan_started = Instant::now();
             let built = build_tree_snapshot(store());
             let scan_ms = scan_started.elapsed().as_secs_f64() * 1000.0;
@@ -534,15 +549,20 @@ fn spawn_reconciliation_worker() -> ReconciliationController {
             }).is_err() { break; }
         }
     }).expect("failed to spawn reconciliation worker");
-    ReconciliationController { worker: Some(worker) }
+    ReconciliationController { worker: Some(worker), shutdown }
 }
-
 impl Drop for ReconciliationController {
     fn drop(&mut self) {
-        if let Some(sender) = RECONCILE_TX.get() { let _ = sender.send(ReconcileCommand::Shutdown); }
-        if let Some(worker) = self.worker.take() { let _ = worker.join(); }
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(sender) = RECONCILE_TX.get() {
+            let _ = sender.try_send(ReconcileCommand::Shutdown);
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ViewerContentError {
@@ -1098,10 +1118,8 @@ impl MemoryModel {
                 for root in &result.changed_roots {
                     changed_roots.push(QVariant::from(QString::from(root.as_str())));
                 }
-                if result.changed_nodes > 0 || result.generation == 1 {
-                    inner.apply_snapshot(result.snapshot);
-                    accepted = true;
-                }
+                inner.apply_snapshot(result.snapshot);
+                accepted = true;
                 inner.applied_generation = result.generation;
             }
             let apply_ms = apply_started.elapsed().as_secs_f64() * 1000.0;
@@ -1124,6 +1142,11 @@ impl MemoryModel {
             self.reconciliation_applied(result.generation, changed_roots, result.changed_nodes as i32);
             self.notify_selection();
             self.stats_changed();
+            if std::env::args().any(|argument| argument == "--headless")
+                && !QT_READY_REPORTED.swap(true, Ordering::AcqRel)
+            {
+                eprintln!("MMU_QT_READY");
+            }
         }
     }
 
@@ -1731,31 +1754,48 @@ fn parse_headless_activity(spec: &str) -> Vec<(Duration, ActivityEventType, Stri
 
 /// Headless-only production-format event injection. Events still traverse the
 /// Unix datagram publisher, subscriber, decoder, tracker, and QML signal path.
-fn schedule_headless_activity(root: &str) {
-    let Some(spec) = std::env::args().find_map(|argument| {
+fn schedule_headless_activity(root: &str, shutdown: Arc<AtomicBool>) -> Option<JoinHandle<()>> {
+    let spec = std::env::args().find_map(|argument| {
         argument
             .strip_prefix("--headless-events=")
             .map(str::to_string)
-    }) else {
-        return;
-    };
+    })?;
     let events = parse_headless_activity(&spec);
     if events.is_empty() {
-        return;
+        return None;
     }
     let root = root.to_string();
-    let _ = thread::Builder::new()
+    thread::Builder::new()
         .name("headless-activity".into())
         .spawn(move || {
+            // Delays are measured from the first accepted reconciliation, not
+            // from process/thread startup. Polling keeps shutdown responsive.
+            while !QT_READY_REPORTED.load(Ordering::Acquire) {
+                if shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
             let Ok(store) = MemoryStore::open(Path::new(&root)) else {
                 return;
             };
             let publisher = ActivityPublisher::new(&store);
             let started = Instant::now();
             for (delay, event_type, path) in events {
-                thread::sleep(delay.saturating_sub(started.elapsed()));
+                while started.elapsed() < delay {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
+                    thread::sleep((delay.saturating_sub(started.elapsed())).min(Duration::from_millis(20)));
+                }
                 let retry_until = Instant::now() + Duration::from_secs(1);
                 loop {
+                    if shutdown.load(Ordering::Acquire) {
+                        return;
+                    }
                     match publisher.publish(event_type, &path) {
                         Ok(()) => break,
                         Err(_) if Instant::now() < retry_until => {
@@ -1768,7 +1808,8 @@ fn schedule_headless_activity(root: &str) {
                     }
                 }
             }
-        });
+        })
+        .ok()
 }
 // ══════════════════════════════════════════════════════════════════════════
 //  Entry point
@@ -1786,7 +1827,8 @@ fn main() {
     let watcher_shutdown = Arc::new(AtomicBool::new(false));
     let watcher = init_filesystem_bridge(&root, Arc::clone(&watcher_shutdown));
     let reconciliation = spawn_reconciliation_worker();
-    schedule_headless_activity(&root);
+    let headless_activity = schedule_headless_activity(&root, Arc::clone(&watcher_shutdown));
+
 
     // Prefer native Wayland interactively, but preserve explicit offscreen or
     // minimal platform selection used by the production headless path.
@@ -1815,9 +1857,14 @@ fn main() {
 
     // Run event loop, then stop background owners without blocking Qt.
     engine.exec();
-    watcher_shutdown.store(true, Ordering::Relaxed);
+    eprintln!("MMU_QT_CLEANUP_BEGIN");
+    watcher_shutdown.store(true, Ordering::Release);
+    if let Some(activity) = headless_activity {
+        let _ = activity.join();
+    }
     let _ = watcher.join();
     drop(reconciliation);
+    eprintln!("MMU_QT_CLEANUP_DONE");
 }
 
 #[cfg(test)]
@@ -2025,7 +2072,7 @@ mod tests {
             std::env::temp_dir().join(format!("mmu_qt_viewer_{}_{}", std::process::id(), name));
         let _ = std::fs::remove_dir_all(&fixture);
         let memory_store = MemoryStore::open(&fixture).unwrap();
-        let relative = format!("records/{name}");
+        let relative = format!("record/{name}");
         let record = MemoryRecord::new(
             relative.clone(),
             "agent:test".to_string(),
@@ -2071,7 +2118,7 @@ mod tests {
             std::env::temp_dir().join(format!("mmu_qt_viewer_{}_errors", std::process::id()));
         let _ = std::fs::remove_dir_all(&fixture);
         let memory_store = MemoryStore::open(&fixture).unwrap();
-        let relative = "records/BROKEN";
+        let relative = "record/BROKEN";
         let mut malformed = MemoryRecord::new(
             relative.to_string(),
             "agent:test".to_string(),
@@ -2089,7 +2136,7 @@ mod tests {
             Err(ViewerContentError::InvalidPath)
         );
         assert_eq!(
-            load_viewer_content(&memory_store, "records/MISSING"),
+            load_viewer_content(&memory_store, "record/MISSING"),
             Err(ViewerContentError::ReadFailed)
         );
         assert_eq!(

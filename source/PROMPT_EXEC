@@ -503,11 +503,11 @@ mod tests {
     #[test]
     fn list_returns_direct_entries() {
         let (store, dir) = temp_store();
-        seed(&store, "ns/ONE", &[], "S1", "C1");
-        seed(&store, "ns/TWO", &[], "S2", "C2");
+        seed(&store, "namespace/ONE", &[], "S1", "C1");
+        seed(&store, "namespace/TWO", &[], "S2", "C2");
 
         let cmd = PromptCommand::List {
-            namespace: "ns".to_string(),
+            namespace: "namespace".to_string(),
         };
         let response = execute_command(&cmd, &store);
         match response {

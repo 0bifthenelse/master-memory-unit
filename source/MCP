@@ -1,15 +1,32 @@
 use mmu_core::{
-    build_context_pack, normalize_human_readable, regenerate_index, ActivityEventType,
-    ActivityPublisher, ActivityScope,
-    IndexFile, MemoryRecord, MemoryStore, OpIdGen, PathPolicy, SearchIndex,
+    build_context_pack, normalize_human_readable, normalize_record_input, normalize_tags,
+    regenerate_index, ActivityEventType, ActivityPublisher, ActivityScope, IndexFile, MemoryRecord,
+    MemoryStore, NormalizedRecordInput, OpIdGen, PathPolicy, SearchIndex, SearchSnapshot,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::{btree_map::Entry, BTreeMap};
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
+#[cfg(test)]
+static CANONICAL_SEARCH_TREE_WALKS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+fn register_search_tree_walk_root(root: &Path) {
+    CANONICAL_SEARCH_TREE_WALKS.lock().unwrap().insert(root.to_path_buf(), 0);
+}
+#[cfg(test)]
+fn unregister_search_tree_walk_root(root: &Path) {
+    CANONICAL_SEARCH_TREE_WALKS.lock().unwrap().remove(root);
+}
+#[cfg(test)]
+fn search_tree_walk_count(root: &Path) -> usize {
+    CANONICAL_SEARCH_TREE_WALKS.lock().unwrap().get(root).copied().unwrap_or(0)
+}
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-memory-unit";
 const SERVER_VERSION: &str = "0.1.0";
@@ -63,15 +80,38 @@ impl LastReadTracker {
     }
 }
 
+fn normalization_json(normalized: &NormalizedRecordInput) -> Value {
+    json!({
+        "changed": normalized.changed,
+        "uppercase_code_point_count": normalized.uppercase_code_point_count,
+        "literal_u2014_count": normalized.literal_u2014_count,
+        "em_dash_entity_count": normalized.em_dash_entity_count,
+        "protected_token_count": normalized.protected_token_count,
+    })
+}
+
+#[derive(Default)]
+struct SearchState {
+    index: Option<SearchIndex>,
+    generation: u64,
+    source: Option<&'static str>,
+}
+
 pub struct McpHandler {
     store: MemoryStore,
     policy: PathPolicy,
     publisher: ActivityPublisher,
     op_gen: OpIdGen,
     last_read: LastReadTracker,
+    search_state: Mutex<SearchState>,
+    /// Serializes the scan-and-publish phase.  Readers use the immutable
+    /// process-local snapshot without taking this lock.
+    search_rebuild_lock: Mutex<()>,
 }
-
 const ABANDONED_LOCK_MAX_AGE_SECONDS: u64 = 300;
+
+
+
 
 impl McpHandler {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, mmu_core::StoreError> {
@@ -79,20 +119,129 @@ impl McpHandler {
         let policy = PathPolicy::new(&root);
         let store = MemoryStore::open(&root)?;
         let publisher = ActivityPublisher::new(&store);
-        let _ = mmu_core::recover_abandoned_locks(&store, ABANDONED_LOCK_MAX_AGE_SECONDS);
         Ok(McpHandler {
             store,
             policy,
             publisher,
             op_gen: OpIdGen::new(),
             last_read: LastReadTracker::default(),
+            search_state: Mutex::new(SearchState::default()),
+            search_rebuild_lock: Mutex::new(()),
         })
     }
 
-    fn fresh_search_index(&self) -> SearchIndex {
-        SearchIndex::build_from_store_with_policy(&self.store, &self.policy).unwrap_or_default()
+    fn wait_for_clean_search(&self) -> Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self
+            .store
+            .search_dirty_token_count()
+            .map_err(|error| error.to_string())?
+            != 0
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err("SEARCH_INDEX_BUSY".to_string());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Ok(())
     }
 
+    fn publish_search_state(
+        &self,
+        index: SearchIndex,
+        generation: u64,
+        source: &'static str,
+    ) {
+        let mut state = self.search_state.lock().expect("search state poisoned");
+        state.index = Some(index);
+        state.generation = generation;
+        state.source = Some(source);
+    }
+
+    fn fresh_search_state(&self) -> Result<(SearchIndex, &'static str, u64), String> {
+        self.wait_for_clean_search()?;
+        let generation = self
+            .store
+            .search_generation()
+            .map_err(|error| error.to_string())?;
+        {
+            let state = self.search_state.lock().expect("search state poisoned");
+            if state.generation == generation {
+                if let Some(index) = state.index.clone() {
+                    return Ok((index, "memory", generation));
+                }
+            }
+        }
+
+        let _rebuild_guard = self
+            .search_rebuild_lock
+            .lock()
+            .expect("search rebuild lock poisoned");
+
+        // Another caller may have published while this caller waited.
+        self.wait_for_clean_search()?;
+        for _attempt in 0..3 {
+            let generation = self
+                .store
+                .search_generation()
+                .map_err(|error| error.to_string())?;
+            {
+                let state = self.search_state.lock().expect("search state poisoned");
+                if state.generation == generation {
+                    if let Some(index) = state.index.clone() {
+                        return Ok((index, "memory", generation));
+                    }
+                }
+            }
+            let search_dir = self.store.root().join("internal").join("search");
+            if let Ok(snapshot) = SearchSnapshot::load(&search_dir) {
+                if snapshot.generation == generation {
+                    let index = snapshot.index;
+                    self.publish_search_state(index.clone(), generation, "persisted");
+                    return Ok((index, "persisted", generation));
+                }
+            }
+            #[cfg(test)]
+            if let Some(count) = CANONICAL_SEARCH_TREE_WALKS
+                .lock()
+                .unwrap()
+                .get_mut(self.store.root())
+            {
+                *count += 1;
+            }
+            let index = SearchIndex::build_from_store_with_policy(&self.store, &self.policy)
+                .map_err(|error| error.to_string())?;
+            let after = self
+                .store
+                .search_generation()
+                .map_err(|error| error.to_string())?;
+            if after != generation {
+                continue;
+            }
+            if self
+                .store
+                .search_generation()
+                .map_err(|error| error.to_string())?
+                != generation
+            {
+                continue;
+            }
+            fs::create_dir_all(&search_dir).map_err(|error| error.to_string())?;
+            SearchSnapshot::new(generation, index.clone())
+                .save(&search_dir)
+                .map_err(|error| error.to_string())?;
+            self.publish_search_state(index.clone(), generation, "rebuilt");
+            return Ok((index, "rebuilt", generation));
+        }
+        Err("SEARCH_INDEX_BUSY".to_string())
+    }
+
+
+    fn invalidate_search(&self) {
+        let mut state = self.search_state.lock().expect("search state poisoned");
+        state.index = None;
+        state.source = None;
+    }
     /// Rejects paths that target the reserved /master/memory/unit directory
     /// or any path beneath it. Uses string-based comparison so it works for
     /// paths that may not yet exist on disk (e.g., new write targets).
@@ -536,10 +685,12 @@ impl McpHandler {
             .unwrap_or(10) as usize;
         let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
 
-        let index = self.fresh_search_index();
+        let (index, index_source, index_generation) = self.fresh_search_state()?;
         let results = index.search_ranked(&query, tag_filter, max_results, cursor);
 
         Ok(json!({
+            "index_generation": index_generation,
+            "index_source": index_source,
             "hits": results.hits.iter().map(|h| json!({
                 "path": h.path,
                 "score": h.score,
@@ -566,7 +717,7 @@ impl McpHandler {
             .and_then(Value::as_u64)
             .unwrap_or(10) as usize;
 
-        let index = self.fresh_search_index();
+        let (index, index_source, index_generation) = self.fresh_search_state()?;
         let pack = build_context_pack(
             &index,
             &query,
@@ -577,6 +728,8 @@ impl McpHandler {
         );
 
         Ok(json!({
+            "index_generation": index_generation,
+            "index_source": index_source,
             "cache_key": pack.cache_key,
             "query_fingerprint": pack.query_fingerprint,
             "estimated_tokens": pack.estimated_tokens,
@@ -693,15 +846,19 @@ impl McpHandler {
         let summary = arg_str(args, "summary")?;
         let content = arg_str(args, "content")?;
         let agent = arg_str(args, "agent")?;
-        let tags: Vec<String> = args
+        let tags = args
             .get("tags")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
             })
             .unwrap_or_default();
+        let normalized =
+            normalize_record_input(&path, &summary, &content).map_err(|e| e.to_string())?;
 
         if self.store.read_record(Path::new(&path)).is_ok() {
             return Err(format!(
@@ -709,19 +866,27 @@ impl McpHandler {
             ));
         }
 
-        let record = MemoryRecord::new(path.clone(), agent, summary, tags, content);
+        let record = MemoryRecord::new(
+            path.clone(),
+            agent,
+            normalized.summary.clone(),
+            normalize_tags(&tags),
+            normalized.content.clone(),
+        );
         self.store
             .write_record_atomic(Path::new(&path), &record)
             .map_err(|e| e.to_string())?;
 
         let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
         mmu_core::update_index_and_ancestors(&self.store, dir).map_err(|e| e.to_string())?;
+        self.invalidate_search();
 
         Ok(json!({
             "path": record.path,
             "revision": record.revision,
             "content_sha256": record.content_sha256,
             "token_estimate": record.token_estimate,
+            "normalization": normalization_json(&normalized),
             "action": "created",
         }))
     }
@@ -731,6 +896,7 @@ impl McpHandler {
         path: &str,
         expected_revision: u32,
         new_content: String,
+        normalized: NormalizedRecordInput,
         agent: &str,
         action: &str,
     ) -> Result<Value, String> {
@@ -744,11 +910,13 @@ impl McpHandler {
                 let dir = Path::new(path).parent().unwrap_or(Path::new(""));
                 mmu_core::update_index_and_ancestors(&self.store, dir)
                     .map_err(|e| e.to_string())?;
+                self.invalidate_search();
                 Ok(json!({
                     "path": record.path,
                     "revision": record.revision,
                     "content_sha256": record.content_sha256,
                     "token_estimate": record.token_estimate,
+                    "normalization": normalization_json(&normalized),
                     "action": action,
                 }))
             }
@@ -771,18 +939,27 @@ impl McpHandler {
         self.check_not_reserved(&path)?;
         let text = arg_str(args, "text")?;
         let agent = arg_str(args, "agent")?;
-        let expected_revision =
-            args.get("expected_revision")
-                .and_then(Value::as_u64)
-                .ok_or("missing required argument 'expected_revision'")? as u32;
+        let expected_revision = args
+            .get("expected_revision")
+            .and_then(Value::as_u64)
+            .ok_or("missing required argument 'expected_revision'")? as u32;
 
         let current = self
             .store
             .read_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
         let new_content = format!("{}{}", current.content, text);
+        let normalized =
+            normalize_record_input(&path, &current.summary, &new_content).map_err(|e| e.to_string())?;
 
-        self.apply_revisioned_write(&path, expected_revision, new_content, &agent, "appended")
+        self.apply_revisioned_write(
+            &path,
+            expected_revision,
+            normalized.content.clone(),
+            normalized,
+            &agent,
+            "appended",
+        )
     }
 
     fn tool_memory_update(&self, args: &Value) -> Result<Value, String> {
@@ -790,12 +967,25 @@ impl McpHandler {
         self.check_not_reserved(&path)?;
         let content = arg_str(args, "content")?;
         let agent = arg_str(args, "agent")?;
-        let expected_revision =
-            args.get("expected_revision")
-                .and_then(Value::as_u64)
-                .ok_or("missing required argument 'expected_revision'")? as u32;
+        let expected_revision = args
+            .get("expected_revision")
+            .and_then(Value::as_u64)
+            .ok_or("missing required argument 'expected_revision'")? as u32;
+        let current = self
+            .store
+            .read_record(Path::new(&path))
+            .map_err(|e| e.to_string())?;
+        let normalized =
+            normalize_record_input(&path, &current.summary, &content).map_err(|e| e.to_string())?;
 
-        self.apply_revisioned_write(&path, expected_revision, content, &agent, "updated")
+        self.apply_revisioned_write(
+            &path,
+            expected_revision,
+            normalized.content.clone(),
+            normalized,
+            &agent,
+            "updated",
+        )
     }
 
     fn reindex_affected_namespaces(&self, paths: &[&str]) -> Result<(), String> {
@@ -803,6 +993,7 @@ impl McpHandler {
             let dir = Path::new(path).parent().unwrap_or(Path::new(""));
             mmu_core::update_index_and_ancestors(&self.store, dir).map_err(|e| e.to_string())?;
         }
+        self.invalidate_search();
         Ok(())
     }
 
@@ -969,16 +1160,23 @@ impl McpHandler {
             return self.recover_normalization(&transaction_id);
         }
 
-        let namespaces = args
-            .get("namespaces")
-            .and_then(Value::as_array)
-            .ok_or_else(|| "namespaces must be a non-empty array".to_string())?
-            .iter()
-            .map(|v| v.as_str().map(str::to_string).ok_or_else(|| "namespace must be a string".to_string()))
-            .collect::<Result<Vec<_>, _>>()?;
+        let namespaces = if let Some(values) = args.get("namespaces").and_then(Value::as_array) {
+            values
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_string)
+                        .ok_or_else(|| "namespace must be a string".to_string())
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            discover_normalization_namespaces(self.store.root())?
+        };
         validate_normalization_namespaces(self.store.root(), &namespaces)?;
 
-        let entries = collect_normalization_entries(self.store.root(), &namespaces)?;
+        let mut entries = collect_normalization_entries(self.store.root(), &namespaces)?;
+        resolve_normalization_collisions(&mut entries);
         let manifest_sha256 = normalization_manifest_hash(&entries);
         let changed = entries.iter().filter(|e| e.changed).count();
         let literal = entries.iter().map(|e| e.literal_em_dash_count).sum::<usize>();
@@ -1030,14 +1228,39 @@ impl McpHandler {
         mmu_core::atomic_write_bytes(&repair_dir, &txid, &wrapper_bytes).map_err(|e| e.to_string())?;
 
         let mut written = Vec::new();
-        for entry in entries.iter().filter(|e| e.changed) {
-            let mut record = self.store.read_record(Path::new(&entry.path)).map_err(|e| e.to_string())?;
-            if !record.apply_normalization(entry.proposed_summary.clone(), entry.proposed_content.clone(), &agent) {
+        for entry in entries.iter().filter(|entry| entry.changed) {
+            if entry.duplicate {
+                self.store
+                    .repair_move_record(Path::new(&entry.path), Path::new(&entry.destination))
+                    .map_err(|error| error.to_string())?;
+                written.push(entry.destination.clone());
                 continue;
             }
-            if let Err(error) = self.store.write_record_atomic(Path::new(&entry.path), &record) {
+            if entry.destination != entry.path {
+                self.store
+                    .repair_move_record(Path::new(&entry.path), Path::new(&entry.destination))
+                    .map_err(|error| error.to_string())?;
+            }
+            let current_path = if entry.destination != entry.path {
+                &entry.destination
+            } else {
+                &entry.path
+            };
+            let raw = fs::read_to_string(self.store.root().join(current_path))
+                .map_err(|error| error.to_string())?;
+            let mut record = MemoryRecord::parse(&raw).map_err(|error| error.to_string())?;
+            record.path = entry.destination.clone();
+            record.apply_normalization(
+                entry.proposed_summary.clone(),
+                entry.proposed_content.clone(),
+                &agent,
+            );
+            if let Err(error) = self
+                .store
+                .write_record_atomic(Path::new(&entry.destination), &record)
+            {
                 for path in written.iter().rev() {
-                    if let Some(snapshot) = entries.iter().find(|e| &e.path == path) {
+                    if let Some(snapshot) = entries.iter().find(|item| &item.path == path) {
                         let _ = self.store.restore_exact_snapshot(
                             Path::new(path),
                             &snapshot.original_serialized,
@@ -1047,15 +1270,9 @@ impl McpHandler {
                 }
                 return Err(format!("normalization failed: {error}; rollback attempted"));
             }
-            written.push(entry.path.clone());
+            written.push(entry.destination.clone());
         }
-        for namespace in &namespaces {
-            mmu_core::update_index_and_ancestors(&self.store, Path::new(namespace)).map_err(|e| e.to_string())?;
-        }
-        let search = SearchIndex::build_from_store_with_policy(&self.store, &self.policy).map_err(|e| e.to_string())?;
-        let search_dir = self.store.root().join("internal").join("search");
-        fs::create_dir_all(&search_dir).map_err(|e| e.to_string())?;
-        search.save(&search_dir).map_err(|e| e.to_string())?;
+        let _ = self.tool_memory_reindex(&json!({"namespace": ""}))?;
         let committed = json!({"STATUS":"COMMITTED","TRANSACTION_ID":txid,"MANIFEST_SHA256":manifest_sha256,"SNAPSHOTS":snapshots});
         let committed_bytes = serde_json::to_vec(&committed).map_err(|e| e.to_string())?;
         mmu_core::atomic_write_bytes(&repair_dir, &txid, &committed_bytes).map_err(|e| e.to_string())?;
@@ -1088,10 +1305,6 @@ impl McpHandler {
                 hash,
             ).map_err(|e| e.to_string())?;
         }
-        let search = SearchIndex::build_from_store_with_policy(&self.store, &self.policy).map_err(|e| e.to_string())?;
-        let search_dir = self.store.root().join("internal").join("search");
-        fs::create_dir_all(&search_dir).map_err(|e| e.to_string())?;
-        search.save(&search_dir).map_err(|e| e.to_string())?;
         Ok(json!({"action":"recover","transaction_id":transaction_id,"status":"RECOVERED"}))
     }
 
@@ -1109,11 +1322,16 @@ impl McpHandler {
 
         let mut violations = Vec::new();
         validate_dir_recursive(&dir, namespace.is_empty(), &mut violations);
+        let diagnostics = violations
+            .iter()
+            .map(|message| json!({"kind": "violation", "message": message}))
+            .collect::<Vec<_>>();
 
         Ok(json!({
             "namespace": namespace,
             "valid": violations.is_empty(),
             "violations": violations,
+            "diagnostics": diagnostics,
         }))
     }
 
@@ -1121,25 +1339,45 @@ impl McpHandler {
         let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
         self.check_namespace_not_reserved(namespace)?;
 
-        mmu_core::update_index_and_ancestors(&self.store, Path::new(namespace))
-            .map_err(|e| e.to_string())?;
-
-        let search_index = SearchIndex::build_from_store_with_policy(&self.store, &self.policy)
-            .map_err(|e| e.to_string())?;
-        let search_dir = self.store.root().join("internal").join("search");
-        std::fs::create_dir_all(&search_dir).map_err(|e| e.to_string())?;
-        search_index.save(&search_dir).map_err(|e| e.to_string())?;
-
+        let _rebuild_guard = self
+            .search_rebuild_lock
+            .lock()
+            .expect("search rebuild lock poisoned");
+        self.wait_for_clean_search()?;
         let recovered_locks =
             mmu_core::recover_abandoned_locks(&self.store, ABANDONED_LOCK_MAX_AGE_SECONDS)
                 .unwrap_or(0);
+        let search_dir = self.store.root().join("internal").join("search");
 
-        Ok(json!({
-            "namespace": namespace,
-            "indexed_paths": search_index.paths.len(),
-            "recovered_abandoned_locks": recovered_locks,
-            "action": "reindexed",
-        }))
+        for _attempt in 0..3 {
+            let generation = self
+                .store
+                .search_generation()
+                .map_err(|error| error.to_string())?;
+            rebuild_indexes_recursive(&self.store, self.store.root(), Path::new(""))?;
+            let search_index = SearchIndex::build_from_store_with_policy(&self.store, &self.policy)
+                .map_err(|error| error.to_string())?;
+            if self.store.search_generation().map_err(|error| error.to_string())? != generation {
+                continue;
+            }
+            self.wait_for_clean_search()?;
+            if self.store.search_generation().map_err(|error| error.to_string())? != generation {
+                continue;
+            }
+            fs::create_dir_all(&search_dir).map_err(|error| error.to_string())?;
+            SearchSnapshot::new(generation, search_index.clone())
+                .save(&search_dir)
+                .map_err(|error| error.to_string())?;
+            self.publish_search_state(search_index.clone(), generation, "rebuilt");
+            return Ok(json!({
+                "namespace": namespace,
+                "indexed_paths": search_index.paths.len(),
+                "generation": generation,
+                "recovered_abandoned_locks": recovered_locks,
+                "action": "reindexed",
+            }));
+        }
+        Err("SEARCH_INDEX_BUSY".to_string())
     }
 
     fn tool_memory_stats(&self, args: &Value) -> Result<Value, String> {
@@ -1211,52 +1449,61 @@ impl McpHandler {
             match args.get("scan_dirs").and_then(Value::as_array) {
                 Some(dirs) => dirs
                     .iter()
-                    .filter_map(|v| v.as_str().map(std::path::PathBuf::from))
+                    .filter_map(|value| value.as_str().map(std::path::PathBuf::from))
                     .collect(),
                 None => mmu_core::default_risk_dirs(),
             };
-
         let hits = mmu_core::scan_for_leaks(&scan_dirs, self.store.root(), max_depth);
-
         Ok(json!({
-            "scanned_dirs": scan_dirs.iter().map(|d| d.display().to_string()).collect::<Vec<_>>(),
+            "scanned_dirs": scan_dirs.iter().map(|dir| dir.display().to_string()).collect::<Vec<_>>(),
             "confinement_root": self.store.root().display().to_string(),
             "leak_count": hits.len(),
-            "leaks": hits.iter().map(|h| json!({
-                "path": h.path.display().to_string(),
-                "marker": h.marker,
+            "leaks": hits.iter().map(|hit| json!({
+                "path": hit.path.display().to_string(),
+                "marker": hit.marker,
             })).collect::<Vec<_>>(),
         }))
     }
 }
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    digest.iter().map(|b| format!("{b:02x}")).collect()
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 #[derive(Debug, Clone)]
 struct NormalizationEntry {
     path: String,
+    destination: String,
     original_serialized: String,
     original_serialized_sha256: String,
     proposed_serialized_sha256: String,
+    semantic_hash: String,
     proposed_summary: String,
     proposed_content: String,
     changed: bool,
+    duplicate: bool,
     changed_unicode_code_points: usize,
     literal_em_dash_count: usize,
     em_dash_entity_count: usize,
     protected_token_count: usize,
     protected_token_fingerprint: String,
+    correction_reasons: Vec<String>,
 }
 
 impl NormalizationEntry {
     fn summary_json(&self) -> Value {
         json!({
-            "path": self.path, "changed": self.changed,
+            "path": self.path,
+        "semantic_hash": self.semantic_hash,
+        "duplicate": self.duplicate,
+            "original_path": self.path,
+            "canonical_path": self.destination,
+            "proposed_destination": self.destination,
+            "changed": self.changed,
             "original_serialized_sha256": self.original_serialized_sha256,
             "proposed_serialized_sha256": self.proposed_serialized_sha256,
+            "correction_reasons": self.correction_reasons,
             "changed_unicode_code_points": self.changed_unicode_code_points,
-            "literal_em_dash_count": self.literal_em_dash_count,
+            "literal_u2014_count": self.literal_em_dash_count,
             "em_dash_entity_count": self.em_dash_entity_count,
             "protected_token_count": self.protected_token_count,
             "protected_token_fingerprint": self.protected_token_fingerprint
@@ -1264,10 +1511,13 @@ impl NormalizationEntry {
     }
 }
 
+
 fn normalization_manifest_hash(entries: &[NormalizationEntry]) -> String {
     let mut bytes = Vec::new();
     for entry in entries {
         bytes.extend_from_slice(entry.path.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(entry.destination.as_bytes());
         bytes.push(0);
         bytes.extend_from_slice(entry.original_serialized_sha256.as_bytes());
         bytes.push(0);
@@ -1277,6 +1527,23 @@ fn normalization_manifest_hash(entries: &[NormalizationEntry]) -> String {
     sha256_hex(&bytes)
 }
 
+fn discover_normalization_namespaces(root: &Path) -> Result<Vec<String>, String> {
+    let mut namespaces = fs::read_dir(root)
+        .map_err(|e| format!("cannot enumerate memory root: {e}"))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            let file_type = entry.file_type().ok()?;
+            (file_type.is_dir()
+                && !file_type.is_symlink()
+                && !mmu_core::default_skip_top_level_dirs().contains(&name.as_str()))
+            .then_some(name)
+        })
+        .collect::<Vec<_>>();
+    namespaces.sort();
+    Ok(namespaces)
+}
+
 fn validate_normalization_namespaces(root: &Path, namespaces: &[String]) -> Result<(), String> {
     if namespaces.is_empty() { return Err("namespaces must be non-empty".to_string()); }
     let mut sorted = namespaces.to_vec();
@@ -1284,12 +1551,6 @@ fn validate_normalization_namespaces(root: &Path, namespaces: &[String]) -> Resu
     if sorted != namespaces || namespaces.windows(2).any(|w| w[0] == w[1]) {
         return Err("namespaces must be sorted and unique".to_string());
     }
-    let raw = fs::read_to_string(root.join("INDEX")).map_err(|e| format!("cannot read root INDEX: {e}"))?;
-    let index = IndexFile::parse(&raw).ok_or_else(|| "malformed root INDEX".to_string())?;
-    let mut indexed = index.entries.iter().filter(|entry| matches!(entry.kind, mmu_core::EntryKind::Dir))
-        .map(|entry| entry.name.clone()).filter(|name| !mmu_core::default_skip_top_level_dirs().contains(&name.as_str())).collect::<Vec<_>>();
-    indexed.sort();
-    if indexed != namespaces { return Err("namespace set differs from current included root INDEX".to_string()); }
     for namespace in namespaces {
         if namespace.is_empty() || namespace.contains('/') || !mmu_core::is_valid_dir_name(namespace) {
             return Err(format!("invalid first-level namespace '{namespace}'"));
@@ -1302,31 +1563,76 @@ fn validate_normalization_namespaces(root: &Path, namespaces: &[String]) -> Resu
     }
     Ok(())
 }
-
 fn collect_normalization_entries(root: &Path, namespaces: &[String]) -> Result<Vec<NormalizationEntry>, String> {
     let mut paths = Vec::new();
-    for namespace in namespaces { collect_record_paths(root.join(namespace), namespace, &mut paths)?; }
+    for namespace in namespaces {
+        collect_record_paths(root.join(namespace), namespace, &mut paths)?;
+    }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut entries = Vec::new();
     for (path, full) in paths {
-        let original_serialized = fs::read_to_string(&full).map_err(|e| format!("cannot read {path}: {e}"))?;
-        let record = MemoryRecord::parse(&original_serialized).map_err(|e| format!("malformed record {path}: {e}"))?;
-        let summary = normalize_human_readable("summary", &path, &record.summary).map_err(|e| e.to_string())?;
-        let content = normalize_human_readable("content", &path, &record.content).map_err(|e| e.to_string())?;
+        let original_serialized =
+            fs::read_to_string(&full).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let record = match MemoryRecord::parse(&original_serialized) {
+            Ok(record) => record,
+            Err(_) => continue,
+        };
+        let destination = mmu_core::canonicalize_memory_path(Path::new(&path), true)
+            .map_err(|e| format!("cannot canonicalize {path}: {e}"))?
+            .to_string_lossy()
+            .to_string();
+        let summary =
+            normalize_human_readable("summary", &path, &record.summary).map_err(|e| e.to_string())?;
+        let content =
+            normalize_human_readable("content", &path, &record.content).map_err(|e| e.to_string())?;
         let mut proposed = record.clone();
+        proposed.path = destination.clone();
         proposed.summary = summary.text.clone();
         proposed.content = content.text.clone();
-        let changed = proposed.summary != record.summary || proposed.content != record.content;
-        let proposed_serialized = if changed { proposed.serialize() } else { original_serialized.clone() };
+        let semantic_hash = sha256_hex(
+            format!("{}\0{}\0{}", proposed.summary, proposed.tags.join(","), proposed.content)
+                .as_bytes(),
+        );
+        let changed = proposed.path != record.path
+            || destination != path
+            || proposed.summary != record.summary
+            || proposed.content != record.content;
+        let proposed_serialized = if changed {
+            proposed.serialize()
+        } else {
+            original_serialized.clone()
+        };
+        let mut correction_reasons = Vec::new();
+        if destination != path {
+            correction_reasons.push("canonical_path".to_string());
+        }
+        if proposed.path != record.path {
+            correction_reasons.push("stale_envelope_path".to_string());
+        }
+        if proposed.summary != record.summary || proposed.content != record.content {
+            correction_reasons.push("human_readable_normalization".to_string());
+        }
         entries.push(NormalizationEntry {
-            path, original_serialized_sha256: sha256_hex(original_serialized.as_bytes()),
-            proposed_serialized_sha256: sha256_hex(proposed_serialized.as_bytes()), original_serialized,
-            proposed_summary: summary.text, proposed_content: content.text, changed,
-            changed_unicode_code_points: summary.changed_unicode_code_points + content.changed_unicode_code_points,
+            path,
+            destination,
+            original_serialized_sha256: sha256_hex(original_serialized.as_bytes()),
+            proposed_serialized_sha256: sha256_hex(proposed_serialized.as_bytes()),
+            semantic_hash,
+            original_serialized,
+            proposed_summary: summary.text,
+            proposed_content: content.text,
+            changed,
+            duplicate: false,
+            changed_unicode_code_points: summary.changed_unicode_code_points
+                + content.changed_unicode_code_points,
             literal_em_dash_count: summary.literal_em_dash_count + content.literal_em_dash_count,
             em_dash_entity_count: summary.em_dash_entity_count + content.em_dash_entity_count,
             protected_token_count: summary.protected_token_count + content.protected_token_count,
-            protected_token_fingerprint: format!("{}:{}", summary.protected_token_fingerprint, content.protected_token_fingerprint),
+            protected_token_fingerprint: format!(
+                "{}:{}",
+                summary.protected_token_fingerprint, content.protected_token_fingerprint
+            ),
+            correction_reasons,
         });
     }
     Ok(entries)
@@ -1334,6 +1640,7 @@ fn collect_normalization_entries(root: &Path, namespaces: &[String]) -> Result<V
 
 fn collect_record_paths(dir: PathBuf, relative: &str, paths: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
     let mut entries = fs::read_dir(&dir).map_err(|e| format!("cannot read {relative}: {e}"))?.collect::<Result<Vec<_>, _>>().map_err(|e| format!("cannot enumerate {relative}: {e}"))?;
+
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let name = entry.file_name().to_string_lossy().to_string();
@@ -1348,6 +1655,92 @@ fn collect_record_paths(dir: PathBuf, relative: &str, paths: &mut Vec<(String, P
             if !mmu_core::is_valid_file_name(&name) { return Err(format!("invalid record name: {child}")); }
             paths.push((child, path));
         } else if !file_type.is_file() { return Err(format!("unsupported filesystem item: {child}")); }
+    }
+    Ok(())
+}
+fn resolve_normalization_collisions(entries: &mut [NormalizationEntry]) {
+    let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        groups.entry(entry.destination.clone()).or_default().push(index);
+    }
+    for (destination, mut indexes) in groups {
+        if indexes.len() < 2 {
+            continue;
+        }
+        indexes.sort_by(|left, right| {
+            let left_canonical = entries[*left].path == destination;
+            let right_canonical = entries[*right].path == destination;
+            right_canonical
+                .cmp(&left_canonical)
+                .then_with(|| entries[*left].path.cmp(&entries[*right].path))
+        });
+        let preferred = indexes[0];
+        let preferred_hash = entries[preferred].semantic_hash.clone();
+        let mut used = BTreeMap::new();
+        used.insert(destination.clone(), preferred);
+        for index in indexes.into_iter().skip(1) {
+            if entries[index].semantic_hash == preferred_hash {
+                entries[index].duplicate = true;
+                entries[index].destination = format!("trash/{}", entries[index].path);
+                entries[index].changed = true;
+                entries[index]
+                    .correction_reasons
+                    .push("semantic_duplicate".to_string());
+                continue;
+            }
+            let destination_path = Path::new(&destination);
+            let parent = destination_path.parent().unwrap_or(Path::new(""));
+            let filename = destination_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("RECORD");
+            let mut prefix_len = 8;
+            loop {
+                let prefix: String = entries[index]
+                    .semantic_hash
+                    .chars()
+                    .take(prefix_len)
+                    .collect::<String>()
+                    .to_ascii_uppercase();
+                let candidate = parent.join(format!("{filename}_{prefix}"));
+                let candidate = candidate.to_string_lossy().to_string();
+                if let Entry::Vacant(slot) = used.entry(candidate.clone()) {
+                    entries[index].destination = candidate.clone();
+                    entries[index].changed = true;
+                    entries[index]
+                        .correction_reasons
+                        .push("hash_suffix_collision".to_string());
+                    slot.insert(index);
+                    break;
+                }
+                prefix_len += 4;
+            }
+        }
+    }
+}
+
+fn rebuild_indexes_recursive(
+    store: &MemoryStore,
+    dir: &Path,
+    relative: &Path,
+) -> Result<(), String> {
+    regenerate_index(store, relative).map_err(|error| error.to_string())?;
+    let entries = fs::read_dir(dir)
+        .map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let file_type = entry.file_type().map_err(|error| error.to_string())?;
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if relative.as_os_str().is_empty()
+            && mmu_core::default_skip_top_level_dirs().contains(&name.as_str())
+        {
+            continue;
+        }
+        let child = relative.join(&name);
+        rebuild_indexes_recursive(store, &entry.path(), &child)?;
     }
     Ok(())
 }
@@ -1456,6 +1849,13 @@ fn validate_dir_recursive(dir: &Path, is_top_level: bool, violations: &mut Vec<S
                 ));
                 continue;
             }
+            if !mmu_core::is_singular_name(&name) {
+                violations.push(format!(
+                    "non-singular directory name '{}' suggests '{}'",
+                    name,
+                    mmu_core::singularize_name(&name)
+                ));
+            }
             if !entry.path().join("INDEX").is_file() {
                 violations.push(format!("missing INDEX in {}", entry.path().display()));
             }
@@ -1471,13 +1871,30 @@ fn validate_dir_recursive(dir: &Path, is_top_level: bool, violations: &mut Vec<S
             match std::fs::read_to_string(entry.path()) {
                 Ok(raw) => match MemoryRecord::parse(&raw) {
                     Ok(record) => {
-                        if let Err(error) = mmu_core::validate_record_fields(&record.path, &record.summary, &record.content) {
+                        if !mmu_core::is_singular_name(&name) {
+                            violations.push(format!(
+                                "non-singular file name '{}' suggests '{}'",
+                                name,
+                                mmu_core::singularize_name(&name)
+                            ));
+                        }
+                        if let Err(error) = mmu_core::validate_record_fields(
+                            &record.path,
+                            &record.summary,
+                            &record.content,
+                        ) {
                             violations.push(error.to_string());
                         }
                     }
-                    Err(error) => violations.push(format!("malformed record {}: {error}", entry.path().display())),
+                    Err(error) => violations.push(format!(
+                        "malformed record {}: {error}",
+                        entry.path().display()
+                    )),
                 },
-                Err(e) => violations.push(format!("cannot read {}: {e}", entry.path().display())),
+                Err(error) => violations.push(format!(
+                    "cannot read {}: {error}",
+                    entry.path().display()
+                )),
             }
         }
     }
@@ -2401,7 +2818,7 @@ mod tests {
     }
 
     #[test]
-    fn reindex_rebuilds_stale_aggregates_and_search_index() {
+    fn reindex_rebuilds_stale_aggregates_and_search_snapshot() {
         let (mut handler, dir) = temp_handler();
         let write_call = json!({
             "name": "memory_write",
@@ -2415,11 +2832,10 @@ mod tests {
         let text = result["content"][0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["indexed_paths"], 1);
-        assert!(dir
-            .join("internal")
-            .join("search")
-            .join("SEARCH_INDEX")
-            .is_file());
+        let search_dir = dir.join("internal").join("search");
+        let snapshot = SearchSnapshot::load(&search_dir).unwrap();
+        assert_eq!(snapshot.generation, parsed["generation"].as_u64().unwrap());
+        assert_eq!(snapshot.index.paths.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2517,32 +2933,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[test]
-    fn startup_recovers_stale_abandoned_locks() {
-        let dir = std::env::temp_dir().join(format!(
-            "mmu_mcp_lock_recovery_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let locks_dir = dir.join("internal").join("locks");
-        std::fs::create_dir_all(&locks_dir).unwrap();
-        std::fs::write(locks_dir.join("STALEHASH"), b"").unwrap();
-
-        // Backdate the lock file so it looks abandoned by a crashed process.
-        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
-        let file = std::fs::File::open(locks_dir.join("STALEHASH")).unwrap();
-        file.set_modified(old_time).unwrap();
-
-        let _handler = McpHandler::new(&dir).unwrap();
-        assert!(
-            !locks_dir.join("STALEHASH").exists(),
-            "startup should have recovered the stale lock"
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
 
     #[test]
     fn reindex_recovers_stale_abandoned_locks() {
@@ -2893,43 +3283,47 @@ mod tests {
     }
 
     #[test]
-    fn write_with_lowercase_content_is_rejected_and_not_persisted() {
+    fn normalizes_lowercase_content_on_write() {
         let (mut handler, dir) = temp_handler();
         let write_call = json!({
             "name": "memory_write",
             "arguments": {"path": "a/RECORD", "summary": "S", "content": "lowercase not allowed", "agent": "agent:test"}
         });
         let result = handler.handle_request("tools/call", &write_call).unwrap();
-        assert_eq!(result["isError"], true);
-        let message = result["content"][0]["text"].as_str().unwrap();
-        assert!(message.contains("UPPERCASE_REQUIRED"));
-        assert!(
-            !dir.join("a/RECORD").exists(),
-            "no file must be created on validation failure"
-        );
+        assert_eq!(result["isError"], false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["normalization"]["changed"], true);
+        let read_call = json!({"name": "memory_read", "arguments": {"path": "a/RECORD"}});
+        let read_result = handler.handle_request("tools/call", &read_call).unwrap();
+        let read_text = read_result["content"][0]["text"].as_str().unwrap();
+        let read_parsed: Value = serde_json::from_str(read_text).unwrap();
+        assert_eq!(read_parsed["content"], "LOWERCASE NOT ALLOWED");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn write_with_em_dash_content_is_rejected_and_not_persisted() {
+    fn normalizes_em_dash_content_on_write() {
         let (mut handler, dir) = temp_handler();
         let write_call = json!({
             "name": "memory_write",
             "arguments": {"path": "a/RECORD", "summary": "S", "content": "ALPHA \u{2014} BETA", "agent": "agent:test"}
         });
         let result = handler.handle_request("tools/call", &write_call).unwrap();
-        assert_eq!(result["isError"], true);
-        let message = result["content"][0]["text"].as_str().unwrap();
-        assert!(message.contains("EM_DASH_BANNED"));
-        assert!(
-            !dir.join("a/RECORD").exists(),
-            "no file must be created on validation failure"
-        );
+        assert_eq!(result["isError"], false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["normalization"]["literal_u2014_count"], 1);
+        let read_call = json!({"name": "memory_read", "arguments": {"path": "a/RECORD"}});
+        let read_result = handler.handle_request("tools/call", &read_call).unwrap();
+        let read_text = read_result["content"][0]["text"].as_str().unwrap();
+        let read_parsed: Value = serde_json::from_str(read_text).unwrap();
+        assert_eq!(read_parsed["content"], "ALPHA - BETA");
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn failed_update_with_invalid_content_leaves_revision_and_last_write_unchanged() {
+    fn normalizes_update_content_and_bumps_revision() {
         let (mut handler, dir) = temp_handler();
         let write_call = json!({
             "name": "memory_write",
@@ -2937,25 +3331,18 @@ mod tests {
         });
         handler.handle_request("tools/call", &write_call).unwrap();
 
-        let read_call = json!({"name": "memory_read", "arguments": {"path": "a/RECORD"}});
-        let before_result = handler.handle_request("tools/call", &read_call).unwrap();
-        let before_text = before_result["content"][0]["text"].as_str().unwrap();
-        let before_parsed: Value = serde_json::from_str(before_text).unwrap();
-        let revision_before = before_parsed["revision"].clone();
-        let last_write_before = before_parsed["last_write"].clone();
-
         let update_call = json!({
             "name": "memory_update",
             "arguments": {"path": "a/RECORD", "expected_revision": 1, "content": "lowercase not allowed", "agent": "agent:test"}
         });
         let update_result = handler.handle_request("tools/call", &update_call).unwrap();
-        assert_eq!(update_result["isError"], true);
-
+        assert_eq!(update_result["isError"], false);
+        let read_call = json!({"name": "memory_read", "arguments": {"path": "a/RECORD"}});
         let after_result = handler.handle_request("tools/call", &read_call).unwrap();
         let after_text = after_result["content"][0]["text"].as_str().unwrap();
         let after_parsed: Value = serde_json::from_str(after_text).unwrap();
-        assert_eq!(after_parsed["revision"], revision_before);
-        assert_eq!(after_parsed["last_write"], last_write_before);
+        assert_eq!(after_parsed["revision"], 2);
+        assert_eq!(after_parsed["content"], "LOWERCASE NOT ALLOWED");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2967,9 +3354,7 @@ mod tests {
             "name": "memory_write",
             "arguments": {"path": "a/RECORD", "summary": "S", "content": md, "agent": "agent:test"}
         });
-        let result = handler.handle_request("tools/call", &write_call).unwrap();
-        assert_eq!(result["isError"], false);
-
+        handler.handle_request("tools/call", &write_call).unwrap();
         let read_call = json!({"name": "memory_read", "arguments": {"path": "a/RECORD"}});
         let read_result = handler.handle_request("tools/call", &read_call).unwrap();
         let text = read_result["content"][0]["text"].as_str().unwrap();
@@ -2977,4 +3362,63 @@ mod tests {
         assert_eq!(parsed["content"].as_str().unwrap(), md);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    fn call_payload(handler: &mut McpHandler, name: &str, arguments: Value) -> Value {
+        let result = handler
+            .handle_request(
+                "tools/call",
+                &json!({"name": name, "arguments": arguments}),
+            )
+            .unwrap();
+        assert_eq!(result["isError"], false, "{result}");
+        serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+    }
+    #[test]
+    fn search_sources_transition_with_deterministic_tree_walk_counts() {
+        let (mut handler, dir) = temp_handler();
+        register_search_tree_walk_root(&dir);
+        assert_eq!(search_tree_walk_count(&dir), 0);
+        call_payload(&mut handler, "memory_write", json!({"path":"project/RECORD","summary":"CACHE NEEDLE","content":"CACHE NEEDLE CONTENT","agent":"agent:test"}));
+        let first = call_payload(&mut handler, "memory_search", json!({"query":"CACHE NEEDLE"}));
+        assert_eq!(first["index_source"], "rebuilt");
+        assert_eq!(search_tree_walk_count(&dir), 1);
+        let second = call_payload(&mut handler, "memory_search", json!({"query":"CACHE NEEDLE"}));
+        assert_eq!(second["index_source"], "memory");
+        assert_eq!(search_tree_walk_count(&dir), 1);
+        let generation = first["index_generation"].clone();
+        drop(handler);
+        let (mut restarted, _) = (McpHandler::new(&dir).unwrap(), dir.clone());
+        assert_eq!(search_tree_walk_count(&dir), 1);
+        let persisted = call_payload(&mut restarted, "memory_search", json!({"query":"CACHE NEEDLE"}));
+        assert_eq!(persisted["index_source"], "persisted");
+        assert_eq!(persisted["index_generation"], generation);
+        assert_eq!(search_tree_walk_count(&dir), 1);
+        call_payload(&mut restarted, "memory_write", json!({"path":"project/SECOND","summary":"SECOND NEEDLE","content":"SECOND CONTENT","agent":"agent:test"}));
+        let rebuilt = call_payload(&mut restarted, "memory_search", json!({"query":"SECOND NEEDLE"}));
+        assert_eq!(rebuilt["index_source"], "rebuilt");
+        assert_eq!(search_tree_walk_count(&dir), 2);
+        unregister_search_tree_walk_root(&dir);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_revision_update_preserves_generation_and_hits() {
+        let (mut handler, dir) = temp_handler();
+        call_payload(
+            &mut handler,
+            "memory_write",
+            json!({"path":"project/STABLE","summary":"STABLE NEEDLE","content":"STABLE CONTENT","agent":"agent:test"}),
+        );
+        let before = call_payload(&mut handler, "memory_search", json!({"query":"STABLE NEEDLE"}));
+        let failed = handler.handle_request("tools/call", &json!({
+            "name":"memory_update",
+            "arguments":{"path":"project/STABLE","expected_revision":99,"summary":"CHANGED","content":"CHANGED","agent":"agent:test"}
+        })).unwrap();
+        assert_eq!(failed["isError"], true);
+        let after = call_payload(&mut handler, "memory_search", json!({"query":"STABLE NEEDLE"}));
+        assert_eq!(after["index_generation"], before["index_generation"]);
+        assert_eq!(after["hits"], before["hits"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
 }

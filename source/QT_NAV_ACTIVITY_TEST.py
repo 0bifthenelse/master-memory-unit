@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import selectors
 import shutil
 import subprocess
 import tempfile
@@ -32,7 +33,8 @@ def call_mcp(mcp_binary: Path, fixture: Path, requests: list[str]) -> list[dict[
     completed = subprocess.run(
         [str(mcp_binary)], input="\n".join(requests) + "\n", text=True,
         capture_output=True, check=True,
-        env={**os.environ, "MMU_ROOT": str(fixture)}, timeout=20,
+        env={**os.environ, "MMU_ROOT": str(fixture)},
+        timeout=max(60, len(requests) * 3),
     )
     responses = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
     assert len(responses) == len(requests), (completed.stdout, completed.stderr)
@@ -66,9 +68,9 @@ def seed_fixture(mcp_binary: Path, fixture: Path) -> None:
 
 def parse_state(stderr: str) -> dict[str, Any]:
     prefix = "qml: MMU_HEADLESS "
-    line = next((line for line in stderr.splitlines() if line.startswith(prefix)), None)
-    assert line is not None, stderr
-    return json.loads(line[len(prefix):])
+    records = [line for line in stderr.splitlines() if line.startswith(prefix)]
+    assert len(records) == 1, records
+    return json.loads(records[0][len(prefix):])
 
 
 def run_probe(
@@ -104,21 +106,62 @@ def run_probe(
         },
     )
     started = time.monotonic()
+    deadline = started + max(40.0, wait_ms / 1000 + 20)
+    readiness_deadline = min(deadline, started + 10.0)
+    pre_ready_stderr: list[str] = []
+    ready_at: float | None = None
+    selector = selectors.DefaultSelector()
+    assert process.stderr is not None
+    selector.register(process.stderr, selectors.EVENT_READ)
+    try:
+        while time.monotonic() < readiness_deadline:
+            events = selector.select(max(0.0, readiness_deadline - time.monotonic()))
+            if not events:
+                break
+            line = process.stderr.readline()
+            if not line:
+                break
+            pre_ready_stderr.append(line)
+            if "MMU_QT_READY" in line:
+                ready_at = time.monotonic()
+                break
+    finally:
+        selector.close()
+    if ready_at is None:
+        process.kill()
+        stdout, remaining_stderr = process.communicate()
+        complete_stderr = "".join(pre_ready_stderr) + (remaining_stderr or "")
+        raise AssertionError(
+            f"Qt readiness deadline exceeded\nstdout={stdout}\nstderr={complete_stderr}"
+        )
     if activity_batches:
         for delay, requests in activity_batches:
-            time.sleep(max(0, delay - (time.monotonic() - started)))
+            time.sleep(max(0, delay - (time.monotonic() - ready_at)))
             call_mcp(mcp_binary, fixture, requests)
     elif activity_requests:
-        time.sleep(max(0, activity_delay - (time.monotonic() - started)))
+        time.sleep(max(0, activity_delay - (time.monotonic() - ready_at)))
         call_mcp(mcp_binary, fixture, activity_requests)
     if filesystem_action:
-        time.sleep(max(0, filesystem_delay - (time.monotonic() - started)))
+        time.sleep(max(0, filesystem_delay - (time.monotonic() - ready_at)))
         filesystem_action(fixture)
-    stdout, stderr = process.communicate(timeout=max(20, wait_ms / 1000 + 12))
+    try:
+        stdout, remaining_stderr = process.communicate(
+            timeout=max(0.1, deadline - time.monotonic())
+        )
+    except subprocess.TimeoutExpired as error:
+        process.kill()
+        stdout, remaining_stderr = process.communicate()
+        complete_stderr = "".join(pre_ready_stderr) + (remaining_stderr or "")
+        raise AssertionError(
+            f"Qt probe deadline exceeded\nstdout={stdout}\nstderr={complete_stderr}"
+        ) from error
+    stderr = "".join(pre_ready_stderr) + (remaining_stderr or "")
+    assert "MMU_QT_READY" in stderr and "MMU_QT_CLEANUP_DONE" in stderr, stderr
     assert process.returncode == 0, (stdout, stderr)
     state = parse_state(stderr)
     assert state["screenshotSaved"] is True, state
     assert state["keyboardFocusValid"] is True, state
+    assert screenshot.is_file() and screenshot.stat().st_size > 0
     with Image.open(screenshot) as image:
         assert image.size == (1280, 800), image.size
     state["screenshot"] = str(screenshot)

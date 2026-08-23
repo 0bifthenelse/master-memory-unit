@@ -154,6 +154,21 @@ impl ShortMemoryClient {
         Ok(ShortMemoryClient { connection })
     }
 
+    pub fn ping(&mut self) -> Result<String, RedisError> {
+        redis::cmd("PING").query(&mut self.connection)
+    }
+
+    pub fn config_get(&mut self, key: &str) -> Result<Option<String>, RedisError> {
+        let values: Vec<String> = redis::cmd("CONFIG")
+            .arg("GET")
+            .arg(key)
+            .query(&mut self.connection)?;
+        Ok(values
+            .chunks_exact(2)
+            .find(|pair| pair[0] == key)
+            .map(|pair| pair[1].clone()))
+    }
+
     pub fn put(&mut self, redis_key: &str, entry: &ShortEntry) -> Result<(), RedisError> {
         match entry.ttl_seconds {
             Some(ttl) => self.connection.set_ex(redis_key, entry.serialize(), ttl),
@@ -343,7 +358,7 @@ mod tests {
                 let mut file = std::fs::File::create(&config_path).unwrap();
                 writeln!(
                     file,
-                    "port 0\nunixsocket {}\ndir {}\nmaxmemory 8gb\nmaxmemory-policy allkeys-lru\nappendonly no\nsave \"\"\nprotected-mode no\ndaemonize no\n",
+                    "port 0\nunixsocket {}\ndir {}\nmaxmemory 8gb\nmaxmemory-policy allkeys-lru\nappendonly no\nsave \"\"\nprotected-mode no\ndaemonize no\ndatabases 1\n",
                     socket_path.display(),
                     dir.display()
                 )
@@ -504,5 +519,36 @@ mod tests {
         let stats = client.memory_stats().unwrap();
         assert!(stats.used_memory_bytes.is_some());
         assert_eq!(stats.maxmemory_policy.as_deref(), Some("allkeys-lru"));
+    }
+
+    #[test]
+    fn live_client_queries_identity_configuration() {
+        let server = TestRedis::start();
+        let mut client = ShortMemoryClient::open(&server.addr).unwrap();
+        assert_eq!(client.ping().unwrap(), "PONG");
+        assert_eq!(client.config_get("port").unwrap().as_deref(), Some("0"));
+        assert_eq!(client.config_get("databases").unwrap().as_deref(), Some("1"));
+        assert_eq!(
+            client.config_get("unixsocket").unwrap().as_deref(),
+            Some(server.addr.strip_prefix("redis+unix://").unwrap())
+        );
+    }
+
+    #[test]
+    fn isolated_unix_socket_instances_do_not_share_keys() {
+        let first = TestRedis::start();
+        let second = TestRedis::start();
+        let mut first_client = ShortMemoryClient::open(&first.addr).unwrap();
+        let mut second_client = ShortMemoryClient::open(&second.addr).unwrap();
+        let entry = ShortEntry::new(
+            ShortEntryType::Short,
+            "isolated:key".to_string(),
+            "agent:test".to_string(),
+            "private".to_string(),
+        );
+        let key = short_key("isolated", "key");
+        first_client.put(&key, &entry).unwrap();
+        assert!(first_client.get(&key).unwrap().is_some());
+        assert!(second_client.get(&key).unwrap().is_none());
     }
 }

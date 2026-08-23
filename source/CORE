@@ -37,13 +37,14 @@ pub use path_policy::{
     PathPolicyError,
 };
 pub use paths::{
-    confine_to_root, is_valid_dir_name, is_valid_file_name, validate_relative_path, PathError,
+    canonicalize_memory_path, confine_to_root, is_singular_name, is_valid_dir_name, is_valid_file_name,
+    singularize_name, validate_relative_path, PathError,
 };
 pub use persistent::{atomic_write_bytes, FileMetadata, MemoryStore, StoreError};
 pub use prompt_exec::{execute_command, PromptResponse, SearchHitView};
 pub use prompt_grammar::{parse_prompt_line, PromptCommand};
-pub use record::{MemoryRecord, RecordError};
-pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults};
+pub use record::{normalize_tags, MemoryRecord, RecordError};
+pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults, SearchSnapshot};
 pub use short_memory::{
     lock_key, meta_key, pack_key, result_key, session_key, short_key, ShortEntry, ShortEntryType,
     ShortMemoryClient, ShortMemoryStats,
@@ -55,8 +56,8 @@ pub use tui::{
 };
 pub use tui_state::{TreeEntry, TreeEntryKind, TuiState};
 pub use validation::{
-    normalize_human_readable, validate_human_readable, validate_record_fields, NormalizationError,
-    NormalizedText, ValidationError, RULE_EM_DASH_BANNED, RULE_UNSAFE_TECHNICAL_EM_DASH,
+    normalize_human_readable, normalize_record_input, validate_human_readable, validate_record_fields,
+    NormalizationError, NormalizedRecordInput, RULE_EM_DASH_BANNED, RULE_UNSAFE_TECHNICAL_EM_DASH,
     RULE_UPPERCASE_REQUIRED,
 };
 pub use watcher::{EventDebouncer, FsEvent, MemoryWatcher, WatcherReducer};

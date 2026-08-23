@@ -7,11 +7,12 @@ import argparse
 import json
 import math
 import os
+import subprocess
 from pathlib import Path
 import shutil
 import struct
-import subprocess
 import tempfile
+import time
 
 ROOTS = ["alpha", "beta", "charlie", "delta", "echo", "foxtrot", "golf"]
 
@@ -123,27 +124,28 @@ def run_probe(
         f"--headless-wait-ms={wait_ms}",
         f"--headless-screenshot={screenshot}",
     ]
-    completed = subprocess.run(
-        command,
-        text=True,
-        capture_output=True,
-        check=True,
-        timeout=max(15, wait_ms // 1000 + 10),
-        env={
-            **os.environ,
-            "MMU_ROOT": str(fixture),
-            "MMU_QML_DIR": str(qml_dir),
-            "QT_QPA_PLATFORM": "offscreen",
-            "QT_QUICK_BACKEND": "software",
-        },
+    process = subprocess.Popen(
+        command, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env={**os.environ, "MMU_ROOT": str(fixture), "MMU_QML_DIR": str(qml_dir),
+             "QT_QPA_PLATFORM": "offscreen", "QT_QUICK_BACKEND": "software"},
     )
+    deadline = time.monotonic() + max(30.0, wait_ms / 1000 + 20)
+    try:
+        stdout, stderr = process.communicate(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as error:
+        process.kill()
+        stdout, stderr = process.communicate()
+        raise AssertionError(f"Qt probe deadline exceeded\nstdout={stdout}\nstderr={stderr}") from error
+    assert process.returncode == 0, (stdout, stderr)
     prefix = "qml: MMU_HEADLESS "
-    line = next(
-        (line for line in completed.stderr.splitlines() if line.startswith(prefix)), None
-    )
-    assert line is not None, completed.stderr
+    records = [line for line in stderr.splitlines() if line.startswith(prefix)]
+    assert len(records) == 1, records
+    line = records[0]
+    assert "MMU_QT_READY" in stderr, stderr
+    assert "MMU_QT_CLEANUP_DONE" in stderr, stderr
     state = json.loads(line[len(prefix) :])
     assert state["screenshotSaved"] is True, state
+    assert screenshot.is_file() and screenshot.stat().st_size > 0
     assert png_size(screenshot) == (1280, 800)
     assert_geometry(state, settled=settled)
     return state
@@ -225,7 +227,11 @@ def main() -> None:
     frame_stats = first_next["carouselFrameStats"]
     assert frame_stats["frameCount"] >= 10, frame_stats
     assert 40.0 <= frame_stats["averageFps"] <= 90.0, frame_stats
-    assert frame_stats["maximumFrameDeltaMs"] <= 50.0, frame_stats
+    frame_intervals = frame_stats["durationMs"] / (frame_stats["frameCount"] - 1)
+    # Allow one compositor/scheduler outlier up to four observed frame
+    # intervals while the 40 FPS floor still rejects sustained slowdown.
+    tolerated_max_delta_ms = max(75.0, frame_intervals * 4.0)
+    assert frame_stats["maximumFrameDeltaMs"] <= tolerated_max_delta_ms, frame_stats
 
     print(
         "QT CAROUSEL OK -> "

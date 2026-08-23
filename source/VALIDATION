@@ -13,6 +13,17 @@ pub struct NormalizedText {
     pub protected_token_fingerprint: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NormalizedRecordInput {
+    pub summary: String,
+    pub content: String,
+    pub uppercase_code_point_count: usize,
+    pub literal_u2014_count: usize,
+    pub em_dash_entity_count: usize,
+    pub protected_token_count: usize,
+    pub changed: bool,
+}
+
 pub type NormalizationError = ValidationError;
 /// A lowercase (or mixed-case) human-readable character was found where full
 /// Unicode-aware uppercase is required.
@@ -312,6 +323,29 @@ pub fn normalize_human_readable(
         em_dash_entity_count,
         protected_token_count: ranges.len(),
         protected_token_fingerprint: fingerprint(text, &ranges),
+    })
+}
+
+#[allow(clippy::result_large_err)]
+pub fn normalize_record_input(
+    path: &str,
+    summary: &str,
+    content: &str,
+) -> Result<NormalizedRecordInput, NormalizationError> {
+    let normalized_summary = normalize_human_readable("summary", path, summary)?;
+    let normalized_content = normalize_human_readable("content", path, content)?;
+    Ok(NormalizedRecordInput {
+        summary: normalized_summary.text.clone(),
+        content: normalized_content.text.clone(),
+        uppercase_code_point_count: normalized_summary.changed_unicode_code_points
+            + normalized_content.changed_unicode_code_points,
+        literal_u2014_count: normalized_summary.literal_em_dash_count
+            + normalized_content.literal_em_dash_count,
+        em_dash_entity_count: normalized_summary.em_dash_entity_count
+            + normalized_content.em_dash_entity_count,
+        protected_token_count: normalized_summary.protected_token_count
+            + normalized_content.protected_token_count,
+        changed: normalized_summary.text != summary || normalized_content.text != content,
     })
 }
 /// Validates that `text` (the record field named `field`, at `path`) is

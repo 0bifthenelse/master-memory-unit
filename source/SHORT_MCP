@@ -1,17 +1,125 @@
 use mmu_core::{
-    build_context_pack, compute_cache_key, pack_key, short_key, update_index_and_ancestors,
-    ActivityEventType, ActivityPublisher, ActivityScope, ContextPack, MemoryRecord, MemoryStore,
-    OpIdGen, SearchIndex, ShortEntry, ShortEntryType, ShortMemoryClient,
+    build_context_pack, compute_cache_key, normalize_record_input, normalize_tags, pack_key, short_key,
+    update_index_and_ancestors, ActivityEventType, ActivityPublisher, ActivityScope, ContextPack,
+    MemoryRecord, MemoryStore, OpIdGen, SearchIndex, ShortEntry, ShortEntryType, ShortMemoryClient,
 };
 use serde_json::{json, Value};
 use std::env;
+use std::fs;
 use std::io::{self, BufRead, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-short-memory-unit";
 const SERVER_VERSION: &str = "0.1.0";
 const DEFAULT_REDIS_ADDR: &str = "redis+unix:///master/memory/internal/redis/REDIS.SOCK";
+
+fn resolve_dedicated_redis_addr_value(addr: &str) -> Result<String, String> {
+    if addr != DEFAULT_REDIS_ADDR {
+        return Err(format!(
+            "DEDICATED_REDIS_REQUIRED: expected {DEFAULT_REDIS_ADDR}"
+        ));
+    }
+    Ok(addr.to_string())
+}
+
+pub fn resolve_dedicated_redis_addr() -> Result<String, String> {
+    let addr = env::var("MMU_SHORT_REDIS_ADDR")
+        .unwrap_or_else(|_| DEFAULT_REDIS_ADDR.to_string());
+    resolve_dedicated_redis_addr_value(&addr)
+}
+
+fn verify_dedicated_redis(client: &mut ShortMemoryClient, socket: &str) -> Result<(), String> {
+    let pong = client.ping().map_err(|error| error.to_string())?;
+    if pong != "PONG" {
+        return Err(format!("DEDICATED_REDIS_REQUIRED: PING returned {pong}"));
+    }
+    let port = client
+        .config_get("port")
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "DEDICATED_REDIS_REQUIRED: CONFIG GET port returned no value".to_string())?;
+    if port != "0" {
+        return Err(format!(
+            "DEDICATED_REDIS_REQUIRED: CONFIG GET port returned {port}, expected 0"
+        ));
+    }
+    let databases = client
+        .config_get("databases")
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            "DEDICATED_REDIS_REQUIRED: CONFIG GET databases returned no value".to_string()
+        })?;
+    if databases != "1" {
+        return Err(format!(
+            "DEDICATED_REDIS_REQUIRED: CONFIG GET databases returned {databases}, expected 1"
+        ));
+    }
+    let configured_socket = client
+        .config_get("unixsocket")
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| {
+            "DEDICATED_REDIS_REQUIRED: CONFIG GET unixsocket returned no value".to_string()
+        })?;
+    if configured_socket != socket {
+        return Err(format!(
+            "DEDICATED_REDIS_REQUIRED: expected unix socket {socket}, found {configured_socket}"
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_dedicated_redis_at(
+    addr: &str,
+    socket: &str,
+    redis_dir: &Path,
+    config_path: &Path,
+    redis_binary: &str,
+) -> Result<(), String> {
+    if let Ok(mut client) = ShortMemoryClient::open(addr) {
+        return verify_dedicated_redis(&mut client, socket);
+    }
+
+    fs::create_dir_all(redis_dir).map_err(|error| error.to_string())?;
+    fs::set_permissions(redis_dir, fs::Permissions::from_mode(0o700))
+        .map_err(|error| error.to_string())?;
+    Command::new(redis_binary)
+        .arg(config_path)
+        .arg("--daemonize")
+        .arg("yes")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("DEDICATED_REDIS_REQUIRED: cannot spawn redis-server: {error}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last_error = "socket did not become ready".to_string();
+    while Instant::now() < deadline {
+        match ShortMemoryClient::open(addr) {
+            Ok(mut client) => match verify_dedicated_redis(&mut client, socket) {
+                Ok(()) => return Ok(()),
+                Err(error) => return Err(error),
+            },
+            Err(error) => last_error = error.to_string(),
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(format!(
+        "DEDICATED_REDIS_REQUIRED: {last_error}; socket {socket} was not ready within 5 seconds"
+    ))
+}
+
+pub fn ensure_dedicated_redis() -> Result<(), String> {
+    let addr = resolve_dedicated_redis_addr()?;
+    ensure_dedicated_redis_at(
+        &addr,
+        "/master/memory/internal/redis/REDIS.SOCK",
+        Path::new("/master/memory/internal/redis"),
+        Path::new("/master/memory/unit/config/REDIS_CONF"),
+        "/usr/bin/redis-server",
+    )
+}
 const DEFAULT_MEMORY_ROOT: &str = "/master/memory";
 
 pub struct ShortMcpHandler {
@@ -487,13 +595,15 @@ impl ShortMcpHandler {
         let key = arg_str(args, "key")?;
         let persistent_path = arg_str(args, "persistent_path")?;
         let summary = arg_str(args, "summary")?;
-        let tags: Vec<String> = args
+        let tags = args
             .get("tags")
             .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
+            .map(|values| {
+                values
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(",")
             })
             .unwrap_or_default();
 
@@ -510,12 +620,14 @@ impl ShortMcpHandler {
             ));
         }
 
+        let normalized =
+            normalize_record_input(&persistent_path, &summary, &entry.content).map_err(|e| e.to_string())?;
         let record = MemoryRecord::new(
             persistent_path.clone(),
             entry.agent.clone(),
-            summary,
-            tags,
-            entry.content.clone(),
+            normalized.summary.clone(),
+            normalize_tags(&tags),
+            normalized.content.clone(),
         );
         self.store
             .write_record_atomic(Path::new(&persistent_path), &record)
@@ -531,6 +643,13 @@ impl ShortMcpHandler {
             "persistent_path": record.path,
             "revision": record.revision,
             "content_sha256": record.content_sha256,
+            "normalization": {
+                "changed": normalized.changed,
+                "uppercase_code_point_count": normalized.uppercase_code_point_count,
+                "literal_u2014_count": normalized.literal_u2014_count,
+                "em_dash_entity_count": normalized.em_dash_entity_count,
+                "protected_token_count": normalized.protected_token_count,
+            },
             "action": "promoted",
         }))
     }
@@ -802,16 +921,35 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
-fn main() -> io::Result<()> {
-    let addr = env::var("MMU_SHORT_REDIS_ADDR").unwrap_or_else(|_| DEFAULT_REDIS_ADDR.to_string());
-    let memory_root = env::var("MMU_ROOT").unwrap_or_else(|_| DEFAULT_MEMORY_ROOT.to_string());
-    let mut handler = ShortMcpHandler::new(&addr, memory_root)
-        .expect("failed to connect to short-term memory redis or open memory store");
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    run_stdio_loop(&mut handler, stdin.lock(), stdout.lock())
+fn run_main_with_io<R: BufRead, W: Write, F>(
+    input: R,
+    output: W,
+    addr: &str,
+    memory_root: impl Into<std::path::PathBuf>,
+    ensure: F,
+) -> io::Result<()>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    resolve_dedicated_redis_addr_value(addr).map_err(io::Error::other)?;
+    ensure().map_err(io::Error::other)?;
+    let mut handler = ShortMcpHandler::new(addr, memory_root).map_err(io::Error::other)?;
+    run_stdio_loop(&mut handler, input, output)
 }
 
+fn main() -> io::Result<()> {
+    let addr = resolve_dedicated_redis_addr().map_err(io::Error::other)?;
+    let memory_root = env::var("MMU_ROOT").unwrap_or_else(|_| DEFAULT_MEMORY_ROOT.to_string());
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    run_main_with_io(
+        stdin.lock(),
+        stdout.lock(),
+        &addr,
+        memory_root,
+        ensure_dedicated_redis,
+    )
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,5 +1452,83 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&memory_root).ok();
+    }
+
+    #[test]
+    fn dedicated_resolver_rejects_tcp_and_alternate_unix_sockets_exactly() {
+        let expected = "DEDICATED_REDIS_REQUIRED: expected redis+unix:///master/memory/internal/redis/REDIS.SOCK";
+        for address in [
+            "redis://127.0.0.1:6379",
+            "redis+unix:///tmp/other.sock",
+            "redis+unix:///master/memory/internal/redis/OTHER.SOCK",
+        ] {
+            assert_eq!(
+                super::resolve_dedicated_redis_addr_value(address),
+                Err(expected.to_string())
+            );
+        }
+    }
+
+    #[test]
+    fn dedicated_resolver_accepts_only_canonical_endpoint() {
+        let address = "redis+unix:///master/memory/internal/redis/REDIS.SOCK";
+        assert_eq!(
+            super::resolve_dedicated_redis_addr_value(address),
+            Ok(address.to_string())
+        );
+    }
+
+    #[test]
+    fn absent_dedicated_socket_attempts_bootstrap_without_system_redis() {
+        let root = std::env::temp_dir().join(format!(
+            "mmu_short_bootstrap_attempt_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let redis_dir = root.join("redis");
+        let socket = redis_dir.join("REDIS.SOCK");
+        let config = root.join("REDIS_CONF");
+        let result = super::ensure_dedicated_redis_at(
+            &format!("redis+unix://{}", socket.display()),
+            &socket.to_string_lossy(),
+            &redis_dir,
+            &config,
+            "/definitely/missing/redis-server",
+        );
+        assert!(redis_dir.is_dir(), "bootstrap must create its private directory");
+        let error = result.expect_err("missing bootstrap binary must fail");
+        assert!(error.starts_with("DEDICATED_REDIS_REQUIRED: cannot spawn redis-server:"));
+        std::fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn startup_failure_is_silent_before_jsonrpc_stdout() {
+        let mut stdout = Vec::new();
+        let input = std::io::Cursor::new(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
+                .to_vec(),
+        );
+        let error = super::run_main_with_io(
+            input,
+            &mut stdout,
+            "redis://127.0.0.1:6379",
+            std::env::temp_dir().join("mmu_short_startup_failure_test"),
+            || panic!("bootstrap must not run for a rejected endpoint"),
+        )
+        .expect_err("system Redis must be rejected before JSON-RPC startup");
+        assert!(
+            error
+                .to_string()
+                .starts_with("DEDICATED_REDIS_REQUIRED:"),
+            "unexpected startup error: {error}"
+        );
+        assert!(
+            stdout.is_empty(),
+            "preflight failure emitted stdout bytes: {:?}",
+            stdout
+        );
     }
 }

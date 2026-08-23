@@ -391,17 +391,17 @@ mod tests {
         let (store, dir) = temp_store();
         for name in ["ZEBRA", "ALPHA", "MID"] {
             let record = MemoryRecord::new(
-                format!("ns/{name}"),
+                format!("namespace/{name}"),
                 "agent:pi".to_string(),
                 "S".to_string(),
                 vec![],
                 "C".to_string(),
             );
             store
-                .write_record_atomic(Path::new(&format!("ns/{name}")), &record)
+                .write_record_atomic(Path::new(&format!("namespace/{name}")), &record)
                 .unwrap();
         }
-        let index = regenerate_index(&store, Path::new("ns")).unwrap();
+        let index = regenerate_index(&store, Path::new("namespace")).unwrap();
         let names: Vec<&str> = index.entries.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, vec!["ALPHA", "MID", "ZEBRA"]);
         std::fs::remove_dir_all(&dir).ok();

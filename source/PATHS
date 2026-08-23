@@ -16,10 +16,116 @@ pub enum PathError {
     InvalidDirName(String),
     #[error("file name '{0}' is not uppercase ascii [A-Z0-9_] and extensionless")]
     InvalidFileName(String),
+    #[error("directory name should be '{0}'")]
+    NonSingularDirName(String),
+    #[error("file name should be '{0}'")]
+    NonSingularFileName(String),
     #[error("path contains a control character")]
     ControlCharacter,
     #[error("resolved path escapes the confinement root")]
     Escape,
+}
+
+const IRREGULAR: &[(&str, &str)] = &[
+    ("children", "child"),
+    ("people", "person"),
+    ("men", "man"),
+    ("women", "woman"),
+    ("mice", "mouse"),
+    ("geese", "goose"),
+    ("teeth", "tooth"),
+    ("feet", "foot"),
+];
+
+const VES_FORMS: &[(&str, &str)] = &[
+    ("calves", "calf"),
+    ("dwarves", "dwarf"),
+    ("elves", "elf"),
+    ("halves", "half"),
+    ("knives", "knife"),
+    ("leaves", "leaf"),
+    ("lives", "life"),
+    ("loaves", "loaf"),
+    ("selves", "self"),
+    ("shelves", "shelf"),
+    ("scarves", "scarf"),
+    ("thieves", "thief"),
+    ("wives", "wife"),
+    ("wolves", "wolf"),
+];
+
+const IDENTICAL_SPELLINGS: &[&str] = &[
+    "analysis", "axis", "basis", "crisis", "diagnosis", "ethics", "gas", "news", "series",
+    "species", "status", "thesis", "values",
+];
+
+fn preserve_name_case(original: &str, lowercase: &str) -> String {
+    if original
+        .bytes()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        lowercase.to_ascii_uppercase()
+    } else {
+        lowercase.to_string()
+    }
+}
+
+fn singularize_lower_token(token: &str) -> String {
+    if let Some((_, singular)) = IRREGULAR.iter().find(|(plural, _)| *plural == token) {
+        return (*singular).to_string();
+    }
+    if let Some((_, singular)) = VES_FORMS.iter().find(|(plural, _)| *plural == token) {
+        return (*singular).to_string();
+    }
+    if IDENTICAL_SPELLINGS.contains(&token) || token.len() <= 1 {
+        return token.to_string();
+    }
+    if let Some(stem) = token.strip_suffix("ies") {
+        return format!("{stem}y");
+    }
+    if ["ches", "shes", "xes", "zes", "ses"]
+        .iter()
+        .any(|suffix| token.ends_with(suffix))
+    {
+        return token[..token.len() - 2].to_string();
+    }
+    if token.ends_with("es") {
+        return token[..token.len() - 1].to_string();
+    }
+    if token.ends_with('s') && !token.ends_with("ss") && !token.ends_with("us") && !token.ends_with("is")
+    {
+        return token[..token.len() - 1].to_string();
+    }
+    token.to_string()
+}
+
+fn canonical_alias(lowercase: &str) -> Option<&'static str> {
+    match lowercase {
+        "projects" => Some("project"),
+        "books" => Some("book"),
+        "bookskdp" | "bokskdp" => Some("book_kdp"),
+        "xcom" => Some("x_com"),
+        _ => None,
+    }
+}
+
+/// Returns the canonical singular spelling without changing the caller's
+/// lower- or upper-case naming convention.
+pub fn singularize_name(name: &str) -> String {
+    let lowercase = name.to_ascii_lowercase();
+    if let Some(alias) = canonical_alias(&lowercase) {
+        return preserve_name_case(name, alias);
+    }
+    let canonical = lowercase
+        .split('_')
+        .map(singularize_lower_token)
+        .collect::<Vec<_>>()
+        .join("_");
+    preserve_name_case(name, &canonical)
+}
+
+pub fn is_singular_name(name: &str) -> bool {
+    singularize_name(name) == name
 }
 
 pub fn is_valid_dir_name(name: &str) -> bool {
@@ -43,54 +149,73 @@ pub fn normalize_segment(raw: &str) -> String {
         .collect()
 }
 
-/// Validates a canonical relative path made of directory components plus a
-/// final file component. Does not touch the filesystem.
-pub fn validate_relative_path(rel: &Path, final_is_file: bool) -> Result<(), PathError> {
-    let mut components: Vec<Component> = rel.components().collect();
+fn path_component_name(component: Component<'_>) -> Result<&str, PathError> {
+    let os = match component {
+        Component::Normal(os) => os,
+        Component::CurDir | Component::ParentDir => return Err(PathError::Traversal),
+        Component::RootDir | Component::Prefix(_) => return Err(PathError::AbsoluteNamespace),
+    };
+    let name = os.to_str().ok_or(PathError::InvalidUtf8)?;
+    if name.chars().any(|character| character.is_control()) {
+        return Err(PathError::ControlCharacter);
+    }
+    if name.starts_with('.') {
+        return Err(PathError::DotComponent);
+    }
+    Ok(name)
+}
+
+/// Returns the canonical relative path without touching the filesystem.
+pub fn canonicalize_memory_path(path: &Path, final_is_file: bool) -> Result<PathBuf, PathError> {
+    let components: Vec<Component<'_>> = path.components().collect();
     if components.is_empty() {
         return Err(PathError::Empty);
     }
-
-    for component in &components {
-        match component {
-            Component::Normal(os) => {
-                let s = os.to_str().ok_or(PathError::InvalidUtf8)?;
-                if s.chars().any(|c| c.is_control()) {
-                    return Err(PathError::ControlCharacter);
-                }
-                if s.starts_with('.') {
-                    return Err(PathError::DotComponent);
-                }
+    let mut canonical = PathBuf::new();
+    for (index, component) in components.iter().enumerate() {
+        let name = path_component_name(*component)?;
+        let is_final = index + 1 == components.len();
+        if is_final && final_is_file {
+            if !is_valid_file_name(name) {
+                return Err(PathError::InvalidFileName(name.to_string()));
             }
-            Component::CurDir | Component::ParentDir => return Err(PathError::Traversal),
-            Component::RootDir | Component::Prefix(_) => return Err(PathError::AbsoluteNamespace),
+        } else if !is_valid_dir_name(name) {
+            return Err(PathError::InvalidDirName(name.to_string()));
         }
+        canonical.push(singularize_name(name));
+    }
+    Ok(canonical)
+}
+
+/// Validates a canonical relative path made of directory components plus a
+/// final file component. Does not touch the filesystem.
+pub fn validate_relative_path(rel: &Path, final_is_file: bool) -> Result<(), PathError> {
+    let canonical = canonicalize_memory_path(rel, final_is_file)?;
+    if canonical == rel {
+        return Ok(());
     }
 
-    let last = components.pop().unwrap();
-    let last_name = match last {
-        Component::Normal(os) => os.to_str().ok_or(PathError::InvalidUtf8)?,
-        _ => return Err(PathError::AbsoluteNamespace),
-    };
-
-    if final_is_file {
-        if !is_valid_file_name(last_name) {
-            return Err(PathError::InvalidFileName(last_name.to_string()));
-        }
-    } else if !is_valid_dir_name(last_name) {
-        return Err(PathError::InvalidDirName(last_name.to_string()));
-    }
-
-    for component in components {
-        if let Component::Normal(os) = component {
-            let s = os.to_str().ok_or(PathError::InvalidUtf8)?;
-            if !is_valid_dir_name(s) {
-                return Err(PathError::InvalidDirName(s.to_string()));
-            }
+    let input_components: Vec<Component<'_>> = rel.components().collect();
+    let canonical_components: Vec<Component<'_>> = canonical.components().collect();
+    for (index, (input, expected)) in input_components
+        .iter()
+        .zip(canonical_components.iter())
+        .enumerate()
+    {
+        if input.as_os_str() != expected.as_os_str() {
+            let suggestion = expected
+                .as_os_str()
+                .to_str()
+                .ok_or(PathError::InvalidUtf8)?
+                .to_string();
+            return Err(if final_is_file && index + 1 == input_components.len() {
+                PathError::NonSingularFileName(suggestion)
+            } else {
+                PathError::NonSingularDirName(suggestion)
+            });
         }
     }
-
-    Ok(())
+    Err(PathError::Traversal)
 }
 
 /// Confines `candidate` (already joined onto `root`) to live beneath `root`
@@ -190,6 +315,43 @@ mod tests {
             Err(PathError::AbsoluteNamespace)
         );
     }
+    #[test]
+    fn singularizes_irregular_and_suffix_forms() {
+        assert_eq!(singularize_name("children"), "child");
+        assert_eq!(singularize_name("libraries"), "library");
+        assert_eq!(singularize_name("leaves"), "leaf");
+        assert_eq!(singularize_name("classes"), "class");
+        assert_eq!(singularize_name("status"), "status");
+        assert_eq!(singularize_name("BOOKS"), "BOOK");
+    }
+
+    #[test]
+    fn singularizes_aliases_and_compounds() {
+        assert_eq!(singularize_name("projects"), "project");
+        assert_eq!(singularize_name("bookskdp"), "book_kdp");
+        assert_eq!(singularize_name("bokskdp"), "book_kdp");
+        assert_eq!(singularize_name("xcom"), "x_com");
+        assert_eq!(singularize_name("project_books"), "project_book");
+        assert_eq!(singularize_name("PROJECT_BOOKS"), "PROJECT_BOOK");
+    }
+
+    #[test]
+    fn canonicalizes_and_rejects_noncanonical_components() {
+        let path = Path::new("projects/books/BOOKS");
+        assert_eq!(
+            canonicalize_memory_path(path, true).unwrap(),
+            Path::new("project/book/BOOK")
+        );
+        assert_eq!(
+            validate_relative_path(path, true),
+            Err(PathError::NonSingularDirName("project".to_string()))
+        );
+        assert_eq!(
+            validate_relative_path(Path::new("project/book/BOOKS"), true),
+            Err(PathError::NonSingularFileName("BOOK".to_string()))
+        );
+    }
+
 
     #[test]
     fn confinement_allows_path_inside_root() {

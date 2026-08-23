@@ -2750,7 +2750,7 @@ mod tests {
         seed_namespace(&mut app, "cortex");
         seed_namespace(&mut app, "kernel");
 
-        // Create nested records: kernel/identity, kernel/values/ethics, kernel/values/priorities
+        // Create nested records: kernel/identity, kernel/values/ethics, kernel/values/priority
         let identity = mmu_core::MemoryRecord::new(
             "kernel/identity/IDENTITY".to_string(),
             "agent:test".to_string(),
@@ -2772,7 +2772,7 @@ mod tests {
             .write_record_atomic(Path::new("kernel/values/ethics/ETHICS"), &ethics)
             .unwrap();
         let priorities = mmu_core::MemoryRecord::new(
-            "kernel/values/priorities/PRIORITIES".to_string(),
+            "kernel/values/priority/PRIORITY".to_string(),
             "agent:test".to_string(),
             "PRIORITIES".to_string(),
             vec![],
@@ -2780,7 +2780,7 @@ mod tests {
         );
         app.store
             .write_record_atomic(
-                Path::new("kernel/values/priorities/PRIORITIES"),
+                Path::new("kernel/values/priority/PRIORITY"),
                 &priorities,
             )
             .unwrap();

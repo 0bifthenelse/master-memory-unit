@@ -1,3 +1,36 @@
+#[cfg(test)]
+use std::sync::Mutex;
+
+#[cfg(test)]
+static CANONICAL_TREE_WALKS: Mutex<BTreeMap<std::path::PathBuf, usize>> =
+    Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub fn register_canonical_tree_walk_root(root: &std::path::Path) {
+    CANONICAL_TREE_WALKS
+        .lock()
+        .expect("tree walk counter poisoned")
+        .insert(root.to_path_buf(), 0);
+}
+
+#[cfg(test)]
+pub fn unregister_canonical_tree_walk_root(root: &std::path::Path) {
+    CANONICAL_TREE_WALKS
+        .lock()
+        .expect("tree walk counter poisoned")
+        .remove(root);
+}
+
+#[cfg(test)]
+pub fn canonical_tree_walk_count(root: &std::path::Path) -> usize {
+    CANONICAL_TREE_WALKS
+        .lock()
+        .expect("tree walk counter poisoned")
+        .get(root)
+        .copied()
+        .unwrap_or(0)
+}
+
 use crate::persistent::{atomic_write_bytes, MemoryStore, StoreError};
 use crate::record::MemoryRecord;
 use std::collections::BTreeMap;
@@ -48,6 +81,48 @@ pub struct SearchResults {
     pub hits: Vec<SearchHit>,
     pub next_cursor: Option<usize>,
     pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchSnapshot {
+    pub generation: u64,
+    pub index: SearchIndex,
+}
+
+impl SearchSnapshot {
+    pub fn new(generation: u64, index: SearchIndex) -> Self {
+        Self { generation, index }
+    }
+
+    pub fn serialize(&self) -> String {
+        let raw = self.index.serialize();
+        raw.replacen(
+            "TYPE=SEARCH_INDEX\n",
+            &format!("TYPE=SEARCH_INDEX\nGENERATION={}\n", self.generation),
+            1,
+        )
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let generation = raw
+            .lines()
+            .find_map(|line| line.strip_prefix("GENERATION="))
+            .and_then(|value| value.parse().ok())?;
+        Some(Self {
+            generation,
+            index: SearchIndex::parse(raw)?,
+        })
+    }
+
+    pub fn save(&self, dir: &Path) -> io::Result<()> {
+        atomic_write_bytes(dir, SEARCH_INDEX_FILE_NAME, self.serialize().as_bytes())
+    }
+
+    pub fn load(dir: &Path) -> io::Result<Self> {
+        let raw = std::fs::read_to_string(dir.join(SEARCH_INDEX_FILE_NAME))?;
+        Self::parse(&raw)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed search snapshot"))
+    }
 }
 
 pub fn tokenize(text: &str) -> Vec<String> {
@@ -126,6 +201,14 @@ impl SearchIndex {
         policy: &crate::path_policy::PathPolicy,
     ) -> Result<Self, StoreError> {
         let mut index = SearchIndex::new();
+        #[cfg(test)]
+        if let Some(count) = CANONICAL_TREE_WALKS
+            .lock()
+            .expect("tree walk counter poisoned")
+            .get_mut(store.root())
+        {
+            *count += 1;
+        }
         let root = store.root().to_path_buf();
         walk_records_with_policy(&root, &root, policy, true, &mut index)?;
         Ok(index)
@@ -620,5 +703,26 @@ mod tests {
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].path, "a/RECORD");
         std::fs::remove_dir_all(&dir).ok();
+    }
+    #[test]
+    fn snapshot_round_trip_preserves_exact_generation() {
+        let (store, dir) = temp_store();
+        seed(&store, "a/RECORD", &["tag"], "SEARCHABLE BODY");
+        let index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let snapshot = SearchSnapshot::new(42, index);
+        let snapshot_dir = dir.join("snapshot");
+        std::fs::create_dir_all(&snapshot_dir).unwrap();
+        snapshot.save(&snapshot_dir).unwrap();
+        let loaded = SearchSnapshot::load(&snapshot_dir).unwrap();
+        assert_eq!(loaded.generation, 42);
+        assert_eq!(loaded.index, snapshot.index);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn malformed_and_old_snapshots_are_cache_misses() {
+        assert!(SearchSnapshot::parse("TYPE=SEARCH_INDEX\n").is_none());
+        assert!(SearchSnapshot::parse("TYPE=SEARCH_INDEX\nGENERATION=nope\n").is_none());
+        assert!(SearchSnapshot::parse("TYPE=OLD_INDEX\nGENERATION=7\n").is_none());
     }
 }
