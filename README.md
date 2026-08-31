@@ -199,17 +199,27 @@ Register both executables with an MCP-capable client. Use absolute paths from th
   "mcpServers": {
     "master-memory-unit": {
       "command": "/master/memory/unit/bin/MASTER_MEMORY_UNIT",
-      "args": []
+      "args": [],
+      "env": { "MMU_ROOT": "/master/memory" },
+      "type": "stdio",
+      "timeout": 30000
     },
     "master-short-memory-unit": {
       "command": "/master/memory/unit/bin/MASTER_SHORT_MEMORY_UNIT",
-      "args": []
+      "args": [],
+      "env": {
+        "MMU_ROOT": "/master/memory",
+        "MMU_SHORT_REDIS_ADDR": "redis+unix:///master/memory/internal/redis/REDIS.SOCK"
+      },
+      "type": "stdio",
+      "timeout": 30000
     }
   }
 }
 ```
 
 If the project is checked out elsewhere, replace the two `command` paths with the corresponding absolute paths to `bin/MASTER_MEMORY_UNIT` and `bin/MASTER_SHORT_MEMORY_UNIT`.
+Do not configure an idle timeout for these entries: the MCP host must retain each child process for the session so requests do not repeatedly pay process startup. In OMP the registered keys become the routes `xd://mcp__master_memory_unit_<tool>` and `xd://mcp__master_short_memory_unit_<tool>`; agents call tools through those routes rather than spawning the binaries. `memory_read` is bounded (`metadata_only`, `summary_only`, `max_bytes`, or `max_tokens`); unbounded full-record reads through the MCP route are not part of the contract.
 
 | Variable | Default | Used by |
 | --- | --- | --- |

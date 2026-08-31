@@ -10,7 +10,7 @@ use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 static CANONICAL_SEARCH_TREE_WALKS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
@@ -92,7 +92,7 @@ fn normalization_json(normalized: &NormalizedRecordInput) -> Value {
 
 #[derive(Default)]
 struct SearchState {
-    index: Option<SearchIndex>,
+    index: Option<Arc<SearchIndex>>,
     generation: u64,
     source: Option<&'static str>,
 }
@@ -109,6 +109,16 @@ pub struct McpHandler {
     search_rebuild_lock: Mutex<()>,
 }
 const ABANDONED_LOCK_MAX_AGE_SECONDS: u64 = 300;
+
+struct RevisionedWrite {
+    path: String,
+    expected_revision: u32,
+    new_content: String,
+    normalized: NormalizedRecordInput,
+    agent: String,
+    action: &'static str,
+    replacement_tags: Option<String>,
+}
 
 
 
@@ -148,7 +158,7 @@ impl McpHandler {
 
     fn publish_search_state(
         &self,
-        index: SearchIndex,
+        index: Arc<SearchIndex>,
         generation: u64,
         source: &'static str,
     ) {
@@ -158,7 +168,7 @@ impl McpHandler {
         state.source = Some(source);
     }
 
-    fn fresh_search_state(&self) -> Result<(SearchIndex, &'static str, u64), String> {
+    fn fresh_search_state(&self) -> Result<(Arc<SearchIndex>, &'static str, u64), String> {
         self.wait_for_clean_search()?;
         let generation = self
             .store
@@ -196,7 +206,7 @@ impl McpHandler {
             let search_dir = self.store.root().join("internal").join("search");
             if let Ok(snapshot) = SearchSnapshot::load(&search_dir) {
                 if snapshot.generation == generation {
-                    let index = snapshot.index;
+                    let index = Arc::new(snapshot.index);
                     self.publish_search_state(index.clone(), generation, "persisted");
                     return Ok((index, "persisted", generation));
                 }
@@ -230,13 +240,14 @@ impl McpHandler {
             SearchSnapshot::new(generation, index.clone())
                 .save(&search_dir)
                 .map_err(|error| error.to_string())?;
+            let index = Arc::new(index);
             self.publish_search_state(index.clone(), generation, "rebuilt");
             return Ok((index, "rebuilt", generation));
         }
         Err("SEARCH_INDEX_BUSY".to_string())
+
+
     }
-
-
     fn invalidate_search(&self) {
         let mut state = self.search_state.lock().expect("search state poisoned");
         state.index = None;
@@ -403,6 +414,7 @@ impl McpHandler {
                         "path": {"type": "string"},
                         "expected_revision": {"type": "integer"},
                         "content": {"type": "string"},
+                        "tags": {"type": "array", "items": {"type": "string"}},
                         "agent": {"type": "string"}
                     },
                     "required": ["path", "expected_revision", "content", "agent"]
@@ -771,30 +783,16 @@ impl McpHandler {
             .and_then(Value::as_u64)
             .map(|n| n as u32);
 
-        let mut record = self
+        let record = self
             .store
-            .read_record(Path::new(&path))
-            .map_err(|e| e.to_string())?;
-
-        if let Some(expected) = expected_revision {
-            if record.revision != expected {
-                return Err(format!(
-                    "revision conflict: expected {expected}, current revision is {} (hash {})",
-                    record.revision, record.content_sha256
-                ));
-            }
-        }
-
-        record.touch_read("agent:mcp");
-        self.store
-            .write_record_atomic(Path::new(&path), &record)
+            .read_record_with_touch(Path::new(&path), "agent:mcp", expected_revision)
             .map_err(|e| e.to_string())?;
 
         let base = json!({
             "path": record.path,
             "revision": record.revision,
             "summary": record.summary,
-            "tags": record.tags,
+            "tags": record.tags.iter().map(|tag| tag.to_ascii_uppercase()).collect::<Vec<_>>(),
             "content_sha256": record.content_sha256,
             "content_bytes": record.content_bytes,
             "token_estimate": record.token_estimate,
@@ -891,23 +889,25 @@ impl McpHandler {
         }))
     }
 
-    fn apply_revisioned_write(
-        &self,
-        path: &str,
-        expected_revision: u32,
-        new_content: String,
-        normalized: NormalizedRecordInput,
-        agent: &str,
-        action: &str,
-    ) -> Result<Value, String> {
-        match self.store.write_with_expected_revision(
-            Path::new(path),
+    fn apply_revisioned_write(&self, params: RevisionedWrite) -> Result<Value, String> {
+        let RevisionedWrite {
+            path,
             expected_revision,
             new_content,
+            normalized,
             agent,
+            action,
+            replacement_tags,
+        } = params;
+        match self.store.write_with_expected_revision_and_tags(
+            Path::new(&path),
+            expected_revision,
+            new_content,
+            &agent,
+            replacement_tags,
         ) {
             Ok(record) => {
-                let dir = Path::new(path).parent().unwrap_or(Path::new(""));
+                let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
                 mmu_core::update_index_and_ancestors(&self.store, dir)
                     .map_err(|e| e.to_string())?;
                 self.invalidate_search();
@@ -923,7 +923,7 @@ impl McpHandler {
             Err(mmu_core::StoreError::RevisionConflict { expected, actual }) => {
                 let current_hash = self
                     .store
-                    .read_record(Path::new(path))
+                    .read_record(Path::new(&path))
                     .map(|r| r.content_sha256)
                     .unwrap_or_default();
                 Err(format!(
@@ -952,14 +952,15 @@ impl McpHandler {
         let normalized =
             normalize_record_input(&path, &current.summary, &new_content).map_err(|e| e.to_string())?;
 
-        self.apply_revisioned_write(
-            &path,
+        self.apply_revisioned_write(RevisionedWrite {
+            path,
             expected_revision,
-            normalized.content.clone(),
+            new_content: normalized.content.clone(),
             normalized,
-            &agent,
-            "appended",
-        )
+            agent,
+            action: "appended",
+            replacement_tags: None,
+        })
     }
 
     fn tool_memory_update(&self, args: &Value) -> Result<Value, String> {
@@ -971,6 +972,21 @@ impl McpHandler {
             .get("expected_revision")
             .and_then(Value::as_u64)
             .ok_or("missing required argument 'expected_revision'")? as u32;
+        let replacement_tags = args
+            .get("tags")
+            .map(|value| {
+                let values = value
+                    .as_array()
+                    .ok_or("argument 'tags' must be an array".to_string())?;
+                Ok::<String, String>(
+                    values
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(","),
+                )
+            })
+            .transpose()?;
         let current = self
             .store
             .read_record(Path::new(&path))
@@ -978,14 +994,15 @@ impl McpHandler {
         let normalized =
             normalize_record_input(&path, &current.summary, &content).map_err(|e| e.to_string())?;
 
-        self.apply_revisioned_write(
-            &path,
+        self.apply_revisioned_write(RevisionedWrite {
+            path,
             expected_revision,
-            normalized.content.clone(),
+            new_content: normalized.content.clone(),
             normalized,
-            &agent,
-            "updated",
-        )
+            agent,
+            action: "updated",
+            replacement_tags,
+        })
     }
 
     fn reindex_affected_namespaces(&self, paths: &[&str]) -> Result<(), String> {
@@ -1368,6 +1385,7 @@ impl McpHandler {
             SearchSnapshot::new(generation, search_index.clone())
                 .save(&search_dir)
                 .map_err(|error| error.to_string())?;
+            let search_index = Arc::new(search_index);
             self.publish_search_state(search_index.clone(), generation, "rebuilt");
             return Ok(json!({
                 "namespace": namespace,
@@ -2370,6 +2388,42 @@ mod tests {
     }
 
     #[test]
+    fn memory_read_uppercases_tags_without_mutating_storage() {
+        let (mut handler, dir) = temp_handler();
+        let path = "a/RECORD";
+        let write_call = json!({
+            "name": "memory_write",
+            "arguments": {
+                "path": path,
+                "summary": "S",
+                "tags": ["todo_item"],
+                "content": "C",
+                "agent": "agent:test"
+            }
+        });
+        let write_result = handler.handle_request("tools/call", &write_call).unwrap();
+        assert_eq!(write_result["isError"], false);
+
+        let read_call = json!({
+            "name": "memory_read",
+            "arguments": {
+                "path": path,
+                "metadata_only": true
+            }
+        });
+        let read_result = handler.handle_request("tools/call", &read_call).unwrap();
+        assert_eq!(read_result["isError"], false);
+        let text = read_result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["tags"], json!(["TODO_ITEM"]));
+
+        let stored = handler.store.read_record(Path::new(path)).unwrap();
+        assert_eq!(stored.tags, vec!["todo_item".to_string()]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn every_read_mode_persists_last_read_without_revision_bump() {
         let (mut handler, dir) = temp_handler();
         let path = "a/RECORD";
@@ -2559,7 +2613,7 @@ mod tests {
         let (mut handler, dir) = temp_handler();
         let write_call = json!({
             "name": "memory_write",
-            "arguments": {"path": "a/RECORD", "summary": "S", "content": "V1", "agent": "agent:test"}
+            "arguments": {"path": "a/RECORD", "summary": "S", "tags": ["EXISTING_TAG"], "content": "V1", "agent": "agent:test"}
         });
         handler.handle_request("tools/call", &write_call).unwrap();
 
@@ -2576,6 +2630,39 @@ mod tests {
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert_eq!(parsed["content"], "V2");
         assert_eq!(parsed["revision"], 2);
+        assert_eq!(parsed["tags"], json!(["EXISTING_TAG"]));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn update_replaces_tags_under_matching_revision() {
+        let (mut handler, dir) = temp_handler();
+        let write_call = json!({
+            "name": "memory_write",
+            "arguments": {"path": "a/RECORD", "summary": "S", "tags": ["EXISTING_TAG"], "content": "V1", "agent": "agent:test"}
+        });
+        handler.handle_request("tools/call", &write_call).unwrap();
+
+        let update_call = json!({
+            "name": "memory_update",
+            "arguments": {
+                "path": "a/RECORD",
+                "expected_revision": 1,
+                "content": "V2",
+                "tags": ["TODO_ITEM"],
+                "agent": "agent:test"
+            }
+        });
+        let result = handler.handle_request("tools/call", &update_call).unwrap();
+        assert_eq!(result["isError"], false);
+
+        let read_call = json!({"name": "memory_read", "arguments": {"path": "a/RECORD"}});
+        let read_result = handler.handle_request("tools/call", &read_call).unwrap();
+        let text = read_result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["content"], "V2");
+        assert_eq!(parsed["revision"], 2);
+        assert_eq!(parsed["tags"], json!(["TODO_ITEM"]));
         std::fs::remove_dir_all(&dir).ok();
     }
 

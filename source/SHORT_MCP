@@ -1,7 +1,8 @@
 use mmu_core::{
-    build_context_pack, compute_cache_key, normalize_record_input, normalize_tags, pack_key, short_key,
-    update_index_and_ancestors, ActivityEventType, ActivityPublisher, ActivityScope, ContextPack,
-    MemoryRecord, MemoryStore, OpIdGen, SearchIndex, ShortEntry, ShortEntryType, ShortMemoryClient,
+    build_context_pack, compute_cache_key, normalize_record_input, normalize_tags, pack_key,
+    short_key, update_index_and_ancestors, ActivityEventType, ActivityPublisher, ActivityScope,
+    ContextPack, MemoryRecord, MemoryStore, OpIdGen, PathPolicy, SearchIndex, SearchSnapshot,
+    ShortEntry, ShortEntryType, ShortMemoryClient,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -10,7 +11,38 @@ use std::io::{self, BufRead, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(test)]
+static CANONICAL_SEARCH_TREE_WALKS: Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn register_search_tree_walk_root(root: &Path) {
+    CANONICAL_SEARCH_TREE_WALKS
+        .lock()
+        .expect("tree walk counter poisoned")
+        .insert(root.to_path_buf(), 0);
+}
+
+#[cfg(test)]
+fn unregister_search_tree_walk_root(root: &Path) {
+    CANONICAL_SEARCH_TREE_WALKS
+        .lock()
+        .expect("tree walk counter poisoned")
+        .remove(root);
+}
+
+#[cfg(test)]
+fn search_tree_walk_count(root: &Path) -> usize {
+    CANONICAL_SEARCH_TREE_WALKS
+        .lock()
+        .expect("tree walk counter poisoned")
+        .get(root)
+        .copied()
+        .unwrap_or(0)
+}
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-short-memory-unit";
 const SERVER_VERSION: &str = "0.1.0";
@@ -26,8 +58,7 @@ fn resolve_dedicated_redis_addr_value(addr: &str) -> Result<String, String> {
 }
 
 pub fn resolve_dedicated_redis_addr() -> Result<String, String> {
-    let addr = env::var("MMU_SHORT_REDIS_ADDR")
-        .unwrap_or_else(|_| DEFAULT_REDIS_ADDR.to_string());
+    let addr = env::var("MMU_SHORT_REDIS_ADDR").unwrap_or_else(|_| DEFAULT_REDIS_ADDR.to_string());
     resolve_dedicated_redis_addr_value(&addr)
 }
 
@@ -122,24 +153,132 @@ pub fn ensure_dedicated_redis() -> Result<(), String> {
 }
 const DEFAULT_MEMORY_ROOT: &str = "/master/memory";
 
+#[derive(Default)]
+struct SearchState {
+    index: Option<Arc<SearchIndex>>,
+    generation: u64,
+}
+
 pub struct ShortMcpHandler {
     redis: ShortMemoryClient,
     store: MemoryStore,
+    policy: PathPolicy,
     publisher: ActivityPublisher,
     op_gen: OpIdGen,
+    search_state: Mutex<SearchState>,
+    search_rebuild_lock: Mutex<()>,
 }
 
 impl ShortMcpHandler {
     pub fn new(addr: &str, memory_root: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         let redis = ShortMemoryClient::open(addr).map_err(|e| e.to_string())?;
+        let memory_root = memory_root.into();
+        let policy = PathPolicy::new(&memory_root);
         let store = MemoryStore::open(memory_root).map_err(|e| e.to_string())?;
         let publisher = ActivityPublisher::new(&store);
         Ok(ShortMcpHandler {
             redis,
             store,
+            policy,
             publisher,
             op_gen: OpIdGen::new(),
+            search_state: Mutex::new(SearchState::default()),
+            search_rebuild_lock: Mutex::new(()),
         })
+    }
+
+    fn wait_for_clean_search(&self) -> Result<(), String> {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while self
+            .store
+            .search_dirty_token_count()
+            .map_err(|error| error.to_string())?
+            != 0
+        {
+            if Instant::now() >= deadline {
+                return Err("SEARCH_INDEX_BUSY".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+
+    fn publish_search_state(&self, index: Arc<SearchIndex>, generation: u64) {
+        let mut state = self.search_state.lock().expect("search state poisoned");
+        state.index = Some(index);
+        state.generation = generation;
+    }
+
+    fn fresh_search_state(&self) -> Result<Arc<SearchIndex>, String> {
+        self.wait_for_clean_search()?;
+        let generation = self
+            .store
+            .search_generation()
+            .map_err(|error| error.to_string())?;
+        {
+            let state = self.search_state.lock().expect("search state poisoned");
+            if state.generation == generation {
+                if let Some(index) = state.index.clone() {
+                    return Ok(index);
+                }
+            }
+        }
+
+        let _rebuild_guard = self
+            .search_rebuild_lock
+            .lock()
+            .expect("search rebuild lock poisoned");
+        self.wait_for_clean_search()?;
+
+        for _attempt in 0..3 {
+            let generation = self
+                .store
+                .search_generation()
+                .map_err(|error| error.to_string())?;
+            {
+                let state = self.search_state.lock().expect("search state poisoned");
+                if state.generation == generation {
+                    if let Some(index) = state.index.clone() {
+                        return Ok(index);
+                    }
+                }
+            }
+
+            let search_dir = self.store.root().join("internal").join("search");
+            if let Ok(snapshot) = SearchSnapshot::load(&search_dir) {
+                if snapshot.generation == generation {
+                    let index = Arc::new(snapshot.index);
+                    self.publish_search_state(index.clone(), generation);
+                    return Ok(index);
+                }
+            }
+
+            #[cfg(test)]
+            if let Some(count) = CANONICAL_SEARCH_TREE_WALKS
+                .lock()
+                .expect("tree walk counter poisoned")
+                .get_mut(self.store.root())
+            {
+                *count += 1;
+            }
+            let index = SearchIndex::build_from_store_with_policy(&self.store, &self.policy)
+                .map_err(|error| error.to_string())?;
+            let after = self
+                .store
+                .search_generation()
+                .map_err(|error| error.to_string())?;
+            if after != generation {
+                continue;
+            }
+            fs::create_dir_all(&search_dir).map_err(|error| error.to_string())?;
+            SearchSnapshot::new(generation, index.clone())
+                .save(&search_dir)
+                .map_err(|error| error.to_string())?;
+            let index = Arc::new(index);
+            self.publish_search_state(index.clone(), generation);
+            return Ok(index);
+        }
+        Err("SEARCH_INDEX_BUSY".to_string())
     }
 
     fn tool_defs(&self) -> Vec<Value> {
@@ -620,8 +759,8 @@ impl ShortMcpHandler {
             ));
         }
 
-        let normalized =
-            normalize_record_input(&persistent_path, &summary, &entry.content).map_err(|e| e.to_string())?;
+        let normalized = normalize_record_input(&persistent_path, &summary, &entry.content)
+            .map_err(|e| e.to_string())?;
         let record = MemoryRecord::new(
             persistent_path.clone(),
             entry.agent.clone(),
@@ -753,8 +892,7 @@ impl ShortMcpHandler {
         let lookup_key = compute_cache_key(&normalized_query, namespace_filter, tag_filter);
         let redis_key = pack_key(&lookup_key);
 
-        let index = SearchIndex::build_from_store(&self.store, &["internal", "trash", "unit"])
-            .map_err(|e| e.to_string())?;
+        let index = self.fresh_search_state()?;
 
         if let Some(entry) = self.redis.get(&redis_key).map_err(|e| e.to_string())? {
             if let Some(pack) = ContextPack::parse(&entry.content) {
@@ -1316,6 +1454,7 @@ mod tests {
     #[test]
     fn context_build_reports_miss_then_hit_on_repeat_query() {
         let (mut handler, _server, memory_root) = temp_handler();
+        register_search_tree_walk_root(&memory_root);
         let store = MemoryStore::open(&memory_root).unwrap();
         let record = MemoryRecord::new(
             "blockchain/security/audit/REENTRANCY".to_string(),
@@ -1344,7 +1483,92 @@ mod tests {
         let second_parsed: Value = serde_json::from_str(second_text).unwrap();
         assert_eq!(second_parsed["cache_status"], "hit");
         assert_eq!(second_parsed["cache_key"], first_parsed["cache_key"]);
+        assert_eq!(search_tree_walk_count(&memory_root), 1);
 
+        unregister_search_tree_walk_root(&memory_root);
+        std::fs::remove_dir_all(&memory_root).ok();
+    }
+
+    #[test]
+    fn context_build_reuses_persisted_snapshot_after_handler_restart() {
+        let (mut handler, server, memory_root) = temp_handler();
+        register_search_tree_walk_root(&memory_root);
+        let store = MemoryStore::open(&memory_root).unwrap();
+        let record = MemoryRecord::new(
+            "blockchain/security/audit/RESTART".to_string(),
+            "agent:test".to_string(),
+            "RESTART SNAPSHOT".to_string(),
+            vec!["recovery".to_string()],
+            "PERSISTED SEARCH SNAPSHOT".to_string(),
+        );
+        store
+            .write_record_atomic(Path::new("blockchain/security/audit/RESTART"), &record)
+            .unwrap();
+        let build_call = json!({
+            "name": "short_context_build",
+            "arguments": {"query": "persisted snapshot", "max_tokens": 500}
+        });
+        let first = handler.handle_request("tools/call", &build_call).unwrap();
+        assert_eq!(first["isError"], false);
+        assert_eq!(search_tree_walk_count(&memory_root), 1);
+        drop(handler);
+
+        let mut restarted = ShortMcpHandler::new(&server.addr, &memory_root).unwrap();
+        let second = restarted.handle_request("tools/call", &build_call).unwrap();
+        assert_eq!(second["isError"], false);
+        let second_text = second["content"][0]["text"].as_str().unwrap();
+        let second_parsed: Value = serde_json::from_str(second_text).unwrap();
+        assert_eq!(second_parsed["cache_status"], "hit");
+        assert_eq!(search_tree_walk_count(&memory_root), 1);
+
+        unregister_search_tree_walk_root(&memory_root);
+        std::fs::remove_dir_all(&memory_root).ok();
+    }
+
+    #[test]
+    fn context_build_rebuilds_after_visible_persistent_mutation() {
+        let (mut handler, _server, memory_root) = temp_handler();
+        register_search_tree_walk_root(&memory_root);
+        let store = MemoryStore::open(&memory_root).unwrap();
+        let first_record = MemoryRecord::new(
+            "blockchain/security/audit/FIRST".to_string(),
+            "agent:test".to_string(),
+            "FIRST RECORD".to_string(),
+            vec!["recovery".to_string()],
+            "ORIGINAL SEARCH CONTENT".to_string(),
+        );
+        store
+            .write_record_atomic(Path::new("blockchain/security/audit/FIRST"), &first_record)
+            .unwrap();
+        let build_call = json!({
+            "name": "short_context_build",
+            "arguments": {"query": "search content", "max_tokens": 500}
+        });
+        let first = handler.handle_request("tools/call", &build_call).unwrap();
+        assert_eq!(first["isError"], false);
+        assert_eq!(search_tree_walk_count(&memory_root), 1);
+
+        let second_record = MemoryRecord::new(
+            "blockchain/security/audit/SECOND".to_string(),
+            "agent:test".to_string(),
+            "SECOND RECORD".to_string(),
+            vec!["recovery".to_string()],
+            "NEW SEARCH CONTENT".to_string(),
+        );
+        store
+            .write_record_atomic(
+                Path::new("blockchain/security/audit/SECOND"),
+                &second_record,
+            )
+            .unwrap();
+        let second = handler.handle_request("tools/call", &build_call).unwrap();
+        assert_eq!(second["isError"], false);
+        let second_text = second["content"][0]["text"].as_str().unwrap();
+        let second_parsed: Value = serde_json::from_str(second_text).unwrap();
+        assert_eq!(second_parsed["cache_status"], "miss");
+        assert_eq!(search_tree_walk_count(&memory_root), 2);
+
+        unregister_search_tree_walk_root(&memory_root);
         std::fs::remove_dir_all(&memory_root).ok();
     }
 
@@ -1498,7 +1722,10 @@ mod tests {
             &config,
             "/definitely/missing/redis-server",
         );
-        assert!(redis_dir.is_dir(), "bootstrap must create its private directory");
+        assert!(
+            redis_dir.is_dir(),
+            "bootstrap must create its private directory"
+        );
         let error = result.expect_err("missing bootstrap binary must fail");
         assert!(error.starts_with("DEDICATED_REDIS_REQUIRED: cannot spawn redis-server:"));
         std::fs::remove_dir_all(root).ok();
@@ -1508,8 +1735,7 @@ mod tests {
     fn startup_failure_is_silent_before_jsonrpc_stdout() {
         let mut stdout = Vec::new();
         let input = std::io::Cursor::new(
-            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n"
-                .to_vec(),
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n".to_vec(),
         );
         let error = super::run_main_with_io(
             input,
@@ -1520,9 +1746,7 @@ mod tests {
         )
         .expect_err("system Redis must be rejected before JSON-RPC startup");
         assert!(
-            error
-                .to_string()
-                .starts_with("DEDICATED_REDIS_REQUIRED:"),
+            error.to_string().starts_with("DEDICATED_REDIS_REQUIRED:"),
             "unexpected startup error: {error}"
         );
         assert!(

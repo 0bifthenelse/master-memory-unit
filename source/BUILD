@@ -70,6 +70,13 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo build --workspace --release
 
+RECOVERY_PERF_GATE_OUTPUT="$(python3 "$SOURCE_DIR/RECOVERY_PERF_TEST.py" "$WORKDIR/target/release/master_memory_unit")"
+printf '%s\n' "$RECOVERY_PERF_GATE_OUTPUT"
+printf '%s\n' "$RECOVERY_PERF_GATE_OUTPUT" | tail -1 | grep -q '^PASS:' || {
+    echo "RECOVERY PERF GATE FAILED" >&2
+    exit 1
+}
+
 mkdir -p "$BIN_DIR"
 install -m 0700 "$WORKDIR/target/release/memory_unit" "$BIN_DIR/MEMORY_UNIT"
 install -m 0700 "$WORKDIR/target/release/master_memory_unit" "$BIN_DIR/MASTER_MEMORY_UNIT"

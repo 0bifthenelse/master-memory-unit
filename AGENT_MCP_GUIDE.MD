@@ -31,15 +31,26 @@ Register both servers in your MCP configuration:
   "mcpServers": {
     "master-memory-unit": {
       "command": "/master/memory/unit/bin/MASTER_MEMORY_UNIT",
-      "args": []
+      "args": [],
+      "env": { "MMU_ROOT": "/master/memory" },
+      "type": "stdio",
+      "timeout": 30000
     },
     "master-short-memory-unit": {
       "command": "/master/memory/unit/bin/MASTER_SHORT_MEMORY_UNIT",
-      "args": []
+      "args": [],
+      "env": {
+        "MMU_ROOT": "/master/memory",
+        "MMU_SHORT_REDIS_ADDR": "redis+unix:///master/memory/internal/redis/REDIS.SOCK"
+      },
+      "type": "stdio",
+      "timeout": 30000
     }
   }
 }
 ```
+
+In OMP these registrations expose the routes `xd://mcp__master_memory_unit_<tool>` and `xd://mcp__master_short_memory_unit_<tool>`. Do not configure an idle timeout: the MCP host keeps each child process alive for the session, so requests do not repeatedly pay process startup. Agents use these routes as the integration surface; piping the binaries over stdio directly is a low-level protocol diagnostic, not the agent path. `memory_read` must be bounded (`metadata_only`, `summary_only`, `max_bytes`, or `max_tokens`).
 
 ### Environment Variables
 
@@ -279,7 +290,7 @@ Get short-term memory statistics (Redis availability, usage, hit rate).
 Clean up expired or oldest entries.
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"short_cleanup","arguments":{"mode":"expired"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"short_cleanup","arguments":{"namespace_pattern":"session_steps","keep_count":400}}}
 ```
 
 ### short_promote
@@ -287,7 +298,7 @@ Clean up expired or oldest entries.
 Promote a short-term entry to persistent memory.
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"short_promote","arguments":{"namespace":"context","key":"important_note"}}}
+{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"short_promote","arguments":{"namespace":"context","key":"important_note","persistent_path":"projects/notes/IMPORTANT_NOTE","summary":"ONE-LINE ASCII SUMMARY","tags":["UPPER_TAG"]}}}
 ```
 
 ## COMPLETE WORKFLOW EXAMPLES

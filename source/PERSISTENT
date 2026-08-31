@@ -1,7 +1,7 @@
 use crate::journal::{append_journal_entry, JournalEntry};
 use crate::locks::RecordLock;
 use crate::paths::{canonicalize_memory_path, confine_to_root, validate_relative_path, PathError};
-use crate::record::{MemoryRecord, RecordError};
+use crate::record::{normalize_tags, MemoryRecord, RecordError};
 use crate::validation::{validate_record_fields, ValidationError};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -454,6 +454,57 @@ impl MemoryStore {
         Ok(MemoryRecord::parse(&raw)?)
     }
 
+    /// Reads a record and durably updates only its read receipt.
+    ///
+    /// The record is parsed exactly once while holding its per-record lock,
+    /// then rewritten through the same metadata-checked atomic replacement
+    /// used by normal writes. The read receipt does not alter the search
+    /// projection, so this path deliberately never creates a search mutation
+    /// token or advances the search generation.
+    pub fn read_record_with_touch(
+        &self,
+        rel: &Path,
+        agent: &str,
+        expected_revision: Option<u32>,
+    ) -> Result<MemoryRecord, StoreError> {
+        let relative = rel.to_string_lossy().to_string();
+        let _guard = RecordLock::acquire(self, &relative)?;
+        let full = self.confined_record_path(rel)?;
+        if !full.is_file() {
+            return Err(StoreError::NotFound(relative));
+        }
+
+        let raw = fs::read_to_string(&full)?;
+        let mut record = MemoryRecord::parse(&raw)?;
+        if let Some(expected) = expected_revision {
+            if record.revision != expected {
+                return Err(StoreError::RevisionConflict {
+                    expected,
+                    actual: record.revision,
+                });
+            }
+        }
+        if record.path != relative {
+            return Err(StoreError::SnapshotPathMismatch {
+                path: relative,
+                declared: record.path,
+            });
+        }
+        validate_record_fields(&record.path, &record.summary, &record.content).map_err(Box::new)?;
+        let metadata = FileMetadata::from_metadata(&fs::symlink_metadata(&full)?);
+        record.touch_read(agent);
+
+        let dir = full.parent().ok_or_else(|| {
+            StoreError::Io(io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))
+        })?;
+        let filename = full
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid record filename"))?;
+        atomic_write_bytes_with_metadata(dir, filename, record.serialize().as_bytes(), Some(metadata))?;
+        Ok(record)
+    }
+
     /// Persists `record` atomically through the canonical path and validation
     /// boundary. The serialized envelope is never allowed to claim a
     /// different location than the relative path argument.
@@ -586,12 +637,32 @@ impl MemoryStore {
     /// has written (closing the TOCTOU gap optimistic concurrency alone
     /// leaves open), and appends a semantic audit journal entry recording
     /// the outcome.
+    /// Applies an optimistic-concurrency write while optionally replacing the
+    /// record tags. The legacy entry point below delegates with no replacement
+    /// so callers that do not supply tags preserve the existing values.
     pub fn write_with_expected_revision(
         &self,
         rel: &Path,
         expected_revision: u32,
         new_content: String,
         agent: &str,
+    ) -> Result<MemoryRecord, StoreError> {
+        self.write_with_expected_revision_and_tags(
+            rel,
+            expected_revision,
+            new_content,
+            agent,
+            None,
+        )
+    }
+
+    pub fn write_with_expected_revision_and_tags(
+        &self,
+        rel: &Path,
+        expected_revision: u32,
+        new_content: String,
+        agent: &str,
+        replacement_tags: Option<String>,
     ) -> Result<MemoryRecord, StoreError> {
         let rel_str = rel.to_string_lossy().to_string();
         let _guard = RecordLock::acquire(self, &rel_str)?;
@@ -618,6 +689,9 @@ impl MemoryStore {
                 expected: expected_revision,
                 actual: record.revision,
             });
+        }
+        if let Some(raw_tags) = replacement_tags {
+            record.tags = normalize_tags(&raw_tags);
         }
         record.apply_write(new_content, agent);
         self.write_record_atomic(rel, &record)?;
@@ -945,6 +1019,59 @@ mod tests {
     }
 
     #[test]
+    fn expected_revision_write_replaces_tags_when_supplied() {
+        let (store, dir) = temp_store();
+        let record = MemoryRecord::new(
+            "a/RECORD".to_string(),
+            "agent:pi".to_string(),
+            "S".to_string(),
+            vec!["existing_tag".to_string()],
+            "V1".to_string(),
+        );
+        let rel = Path::new("a/RECORD");
+        store.write_record_atomic(rel, &record).unwrap();
+
+        let updated = store
+            .write_with_expected_revision_and_tags(
+                rel,
+                1,
+                "V2".to_string(),
+                "agent:pi",
+                Some("TODO_ITEM".to_string()),
+            )
+            .unwrap();
+        assert_eq!(updated.tags, vec!["todo_item".to_string()]);
+        assert_eq!(store.read_record(rel).unwrap().tags, updated.tags);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn expected_revision_write_without_tags_preserves_existing_tags() {
+        let (store, dir) = temp_store();
+        let record = MemoryRecord::new(
+            "a/RECORD".to_string(),
+            "agent:pi".to_string(),
+            "S".to_string(),
+            vec!["existing_tag".to_string()],
+            "V1".to_string(),
+        );
+        let rel = Path::new("a/RECORD");
+        store.write_record_atomic(rel, &record).unwrap();
+
+        let updated = store
+            .write_with_expected_revision_and_tags(
+                rel,
+                1,
+                "V2".to_string(),
+                "agent:pi",
+                None,
+            )
+            .unwrap();
+        assert_eq!(updated.tags, vec!["existing_tag".to_string()]);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn trash_then_restore_round_trips_the_record() {
         let (store, dir) = temp_store();
         let record = MemoryRecord::new(
@@ -1145,6 +1272,87 @@ mod tests {
             !dir.join("a/RECORD").exists(),
             "no file must be created on validation failure"
         );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_touch_persists_last_read_after_store_reopen() {
+        let (store, dir) = temp_store();
+        let rel = Path::new("a/RECORD");
+        let record = MemoryRecord::new(
+            "a/RECORD".to_string(),
+            "agent:test".to_string(),
+            "SUMMARY".to_string(),
+            vec![],
+            "CONTENT".to_string(),
+        );
+        store.write_record_atomic(rel, &record).unwrap();
+
+        let touched = store
+            .read_record_with_touch(rel, "agent:reader", Some(record.revision))
+            .unwrap();
+        assert!(touched.last_read.is_some());
+        assert_eq!(touched.last_read_by, "agent:reader");
+        let raw = fs::read_to_string(dir.join(rel)).unwrap();
+        assert!(raw.contains("LAST_READ_BY=agent:reader\n"));
+        assert!(raw.contains("LAST_READ="));
+        assert!(!raw.contains("TXN_"));
+
+        let reopened = MemoryStore::open(&dir).unwrap();
+        let persisted = reopened.read_record(rel).unwrap();
+        assert_eq!(persisted.last_read, touched.last_read);
+        assert_eq!(persisted.last_read_by, "agent:reader");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_touch_preserves_revision_and_rejects_stale_expected_revision() {
+        let (store, dir) = temp_store();
+        let rel = Path::new("a/RECORD");
+        let record = MemoryRecord::new(
+            "a/RECORD".to_string(),
+            "agent:test".to_string(),
+            "SUMMARY".to_string(),
+            vec![],
+            "CONTENT".to_string(),
+        );
+        store.write_record_atomic(rel, &record).unwrap();
+
+        let touched = store
+            .read_record_with_touch(rel, "agent:reader", Some(record.revision))
+            .unwrap();
+        assert_eq!(touched.revision, record.revision);
+        let conflict = store.read_record_with_touch(rel, "agent:reader", Some(record.revision + 1));
+        assert!(matches!(
+            conflict,
+            Err(StoreError::RevisionConflict {
+                expected,
+                actual
+            }) if expected == record.revision + 1 && actual == record.revision
+        ));
+        assert_eq!(store.read_record(rel).unwrap().revision, record.revision);
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn read_touch_does_not_advance_search_generation() {
+        let (store, dir) = temp_store();
+        let rel = Path::new("a/RECORD");
+        let record = MemoryRecord::new(
+            "a/RECORD".to_string(),
+            "agent:test".to_string(),
+            "SUMMARY".to_string(),
+            vec![],
+            "CONTENT".to_string(),
+        );
+        store.write_record_atomic(rel, &record).unwrap();
+        let generation = store.search_generation().unwrap();
+
+        store
+            .read_record_with_touch(rel, "agent:reader", Some(record.revision))
+            .unwrap();
+        assert_eq!(store.search_generation().unwrap(), generation);
+        assert_eq!(store.search_dirty_token_count().unwrap(), 0);
         fs::remove_dir_all(&dir).ok();
     }
 
