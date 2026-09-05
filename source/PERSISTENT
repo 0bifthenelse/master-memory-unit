@@ -255,14 +255,19 @@ impl Drop for SearchMutationToken<'_> {
 }
 
 /// Writes bytes atomically while preserving and verifying an existing target's
-/// mode/owner. The transaction file is flushed and fsynced before the
-/// pre-rename identity check and the containing directory is fsynced after
-/// rename.
+/// mode/owner. When `fsync` is true, the transaction file is flushed and
+/// fsynced before the pre-rename identity check and the containing
+/// directory is fsynced after rename, guaranteeing durability against a
+/// crash. When `fsync` is false, the write is still atomic (rename-based,
+/// never a torn file) but not guaranteed durable: acceptable only for
+/// best-effort metadata such as read-touch bookkeeping that callers must be
+/// able to lose without correctness impact.
 fn atomic_write_bytes_with_metadata(
     dir: &Path,
     filename: &str,
     contents: &[u8],
     expected: Option<FileMetadata>,
+    fsync: bool,
 ) -> Result<(), StoreError> {
     let target = dir.join(filename);
     let expected = expected.or_else(|| {
@@ -278,7 +283,9 @@ fn atomic_write_bytes_with_metadata(
         let mode = expected.map(|metadata| metadata.mode).unwrap_or(FILE_MODE);
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         file.write_all(contents)?;
-        file.sync_all()?;
+        if fsync {
+            file.sync_all()?;
+        }
     }
 
     if let Some(expected) = expected {
@@ -291,8 +298,10 @@ fn atomic_write_bytes_with_metadata(
 
     fs::rename(&txn_path, &target)?;
 
-    if let Ok(dir_handle) = File::open(dir) {
-        dir_handle.sync_all()?;
+    if fsync {
+        if let Ok(dir_handle) = File::open(dir) {
+            dir_handle.sync_all()?;
+        }
     }
 
     if let Some(expected) = expected {
@@ -306,9 +315,9 @@ fn atomic_write_bytes_with_metadata(
 }
 
 /// Writes `contents` into `dir/filename` atomically using the standard
-/// 0600/owner inherited from the creating process.
+/// 0600/owner inherited from the creating process. Always durable (fsynced).
 pub fn atomic_write_bytes(dir: &Path, filename: &str, contents: &[u8]) -> io::Result<()> {
-    atomic_write_bytes_with_metadata(dir, filename, contents, None).map_err(|error| match error {
+    atomic_write_bytes_with_metadata(dir, filename, contents, None, true).map_err(|error| match error {
         StoreError::Io(error) => error,
         other => io::Error::other(other),
     })
@@ -362,6 +371,7 @@ impl MemoryStore {
             "SEARCH_GENERATION",
             format!("{next}\n").as_bytes(),
             None,
+            true,
         )?;
         drop(guard);
         Ok(next)
@@ -460,7 +470,12 @@ impl MemoryStore {
     /// then rewritten through the same metadata-checked atomic replacement
     /// used by normal writes. The read receipt does not alter the search
     /// projection, so this path deliberately never creates a search mutation
-    /// token or advances the search generation.
+    /// token or advances the search generation. It is also intentionally not
+    /// fsynced: last_read/last_read_by is best-effort telemetry, and forcing
+    /// durable disk sync on every read call would make plain reads pay the
+    /// same physical write cost as content mutations. Losing the very last
+    /// touch update to a crash is acceptable; the record content and
+    /// revision, both written durably elsewhere, are unaffected.
     pub fn read_record_with_touch(
         &self,
         rel: &Path,
@@ -501,7 +516,13 @@ impl MemoryStore {
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid record filename"))?;
-        atomic_write_bytes_with_metadata(dir, filename, record.serialize().as_bytes(), Some(metadata))?;
+        atomic_write_bytes_with_metadata(
+            dir,
+            filename,
+            record.serialize().as_bytes(),
+            Some(metadata),
+            false,
+        )?;
         Ok(record)
     }
 
@@ -542,6 +563,7 @@ impl MemoryStore {
             filename,
             record.serialize().as_bytes(),
             expected_metadata,
+            true,
         )?;
         if let Some(mutation) = mutation {
             mutation.commit()?;
@@ -623,7 +645,7 @@ impl MemoryStore {
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid record filename"))?;
-        atomic_write_bytes_with_metadata(dir, filename, serialized.as_bytes(), Some(metadata))?;
+        atomic_write_bytes_with_metadata(dir, filename, serialized.as_bytes(), Some(metadata), true)?;
         if let Some(mutation) = mutation {
             mutation.commit()?;
         }
@@ -754,6 +776,7 @@ impl MemoryStore {
                     filename,
                     record.serialize().as_bytes(),
                     Some(metadata),
+                    true,
                 )?;
             }
         }
@@ -812,6 +835,7 @@ impl MemoryStore {
                     filename,
                     record.serialize().as_bytes(),
                     Some(metadata),
+                    true,
                 )?;
             }
         }

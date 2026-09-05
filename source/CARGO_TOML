@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mmu_core", "crates/mmu_bin", "crates/mmu_mcp", "crates/mmu_short_mcp", "crates/mmu_qt"]
+members = ["crates/mmu_core", "crates/mmu_bin", "crates/mmu_mcp", "crates/mmu_short_mcp", "crates/mmu_imc_mcp", "crates/mmu_qt"]
 
 [workspace.package]
 version = "0.1.0"

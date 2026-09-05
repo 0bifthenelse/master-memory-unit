@@ -30,11 +30,11 @@ WARMUPS = 5
 MIN_RATIO = 5.0
 
 RECORDS = [
-    ("projects/alpha/DESIGN", "distributed cache design for the ingest pipeline", "btree shard lease eviction"),
-    ("projects/alpha/PERF", "throughput numbers for the ingest pipeline benchmark", "p50 p99 latency qps"),
-    ("projects/beta/AUTH", "oauth token rotation and refresh flow", "token refresh expiry scope"),
-    ("projects/beta/DEPLOY", "canary deployment gates and rollback", "canary rollback gate health"),
-    ("infra/redis/TOPOLOGY", "redis socket topology and eviction policy", "unix socket lru maxmemory"),
+    ("project/alpha/DESIGN", "distributed cache design for the ingest pipeline", "btree shard lease eviction ingest pipeline throughput"),
+    ("project/alpha/PERF", "throughput numbers for the ingest pipeline benchmark", "p50 p99 latency qps ingest pipeline throughput"),
+    ("project/beta/AUTH", "oauth token rotation and refresh flow", "token refresh expiry scope rotation"),
+    ("project/beta/DEPLOY", "canary deployment gates and rollback", "canary rollback gate health"),
+    ("infra/redis/TOPOLOGY", "redis socket topology and eviction policy", "unix socket lru maxmemory redis eviction"),
     ("infra/build/BUILD", "disposable workspace cargo build layout", "workspace crate release lto"),
 ]
 QUERIES = ["ingest pipeline throughput", "token rotation refresh", "redis eviction socket", "canary rollback gate"]
@@ -53,6 +53,11 @@ def start_env(root):
     env = dict(os.environ)
     env["MMU_ROOT"] = root
     return env
+
+
+def parse_tool_result(result):
+    """Unwraps the MCP content[0].text JSON payload from a tools/call result."""
+    return json.loads(result["content"][0]["text"])
 
 
 def seed(root, env):
@@ -80,9 +85,10 @@ def seed(root, env):
 
     for response in responses:
         assert "result" in response, "fixture call failed: %r" % (response,)
+    parsed_records = [parse_tool_result(r["result"]) for r in responses[2:]]
     for path, _, _ in RECORDS:
-        found = [r for r in responses[2:] if r["result"].get("path") == path]
-        assert found and found[0]["result"].get("action") == "created", "missing fixture record %s" % path
+        found = [p for p in parsed_records if p.get("path") == path]
+        assert found and found[0].get("action") == "created", "missing fixture record %s" % path
 
 
 def legacy_timings(root, env, ops):
@@ -92,14 +98,14 @@ def legacy_timings(root, env, ops):
         proc = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                 stderr=subprocess.DEVNULL, env=env, text=True)
         proc.stdin.write(rpc(1, "initialize", {}))
-        proc.stdin.write(op[1])
+        proc.stdin.write(op[0])
         proc.stdin.flush()
         proc.stdout.readline()  # initialize response
         line = proc.stdout.readline()
         proc.stdin.close()
         proc.wait(timeout=30)
-        response = json.loads(line)
-        op[0](response)
+        response = parse_tool_result(json.loads(line)["result"])
+        op[1](response)
         samples.append(response)
     return samples
 
@@ -117,7 +123,7 @@ def mcp_session(root, env, ops):
         proc.stdin.flush()
         response = json.loads(proc.stdout.readline())
         assert "result" in response, "mcp call failed: %r" % (response,)
-        check(response["result"])
+        check(parse_tool_result(response["result"]))
 
     for payload, check in ops:
         step(payload, check)

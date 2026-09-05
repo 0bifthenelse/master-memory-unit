@@ -20,13 +20,14 @@ cleanup_stale_workspaces
 WORKDIR="$(mktemp -d -t "${WORKSPACE_MARKER_PREFIX}XXXXXX")"
 trap 'rm -rf "$WORKDIR"' EXIT
 
-mkdir -p "$WORKDIR/crates/mmu_core/src" "$WORKDIR/crates/mmu_bin/src" "$WORKDIR/crates/mmu_mcp/src" "$WORKDIR/crates/mmu_short_mcp/src"
+mkdir -p "$WORKDIR/crates/mmu_core/src" "$WORKDIR/crates/mmu_bin/src" "$WORKDIR/crates/mmu_mcp/src" "$WORKDIR/crates/mmu_short_mcp/src" "$WORKDIR/crates/mmu_imc_mcp/src"
 
 cp "$SOURCE_DIR/CARGO_TOML" "$WORKDIR/Cargo.toml"
 cp "$SOURCE_DIR/CARGO_TOML_CORE" "$WORKDIR/crates/mmu_core/Cargo.toml"
 cp "$SOURCE_DIR/CARGO_TOML_BIN" "$WORKDIR/crates/mmu_bin/Cargo.toml"
 cp "$SOURCE_DIR/CARGO_TOML_MCP" "$WORKDIR/crates/mmu_mcp/Cargo.toml"
 cp "$SOURCE_DIR/CARGO_TOML_SHORT_MCP" "$WORKDIR/crates/mmu_short_mcp/Cargo.toml"
+cp "$SOURCE_DIR/CARGO_TOML_IMC" "$WORKDIR/crates/mmu_imc_mcp/Cargo.toml"
 if [ -f "$SOURCE_DIR/CARGO_LOCK" ]; then
     cp "$SOURCE_DIR/CARGO_LOCK" "$WORKDIR/Cargo.lock"
 fi
@@ -55,6 +56,7 @@ cp "$SOURCE_DIR/ACTIVITY_BUS" "$WORKDIR/crates/mmu_core/src/activity_bus.rs"
 cp "$SOURCE_DIR/CLI" "$WORKDIR/crates/mmu_bin/src/main.rs"
 cp "$SOURCE_DIR/MCP" "$WORKDIR/crates/mmu_mcp/src/main.rs"
 cp "$SOURCE_DIR/SHORT_MCP" "$WORKDIR/crates/mmu_short_mcp/src/main.rs"
+cp "$SOURCE_DIR/IMC" "$WORKDIR/crates/mmu_imc_mcp/src/main.rs"
 
 # Qt frontend crate (mmu_qt)
 mkdir -p "$WORKDIR/crates/mmu_qt/src"
@@ -81,6 +83,7 @@ mkdir -p "$BIN_DIR"
 install -m 0700 "$WORKDIR/target/release/memory_unit" "$BIN_DIR/MEMORY_UNIT"
 install -m 0700 "$WORKDIR/target/release/master_memory_unit" "$BIN_DIR/MASTER_MEMORY_UNIT"
 install -m 0700 "$WORKDIR/target/release/master_short_memory_unit" "$BIN_DIR/MASTER_SHORT_MEMORY_UNIT"
+install -m 0700 "$WORKDIR/target/release/master_memory_unit_imc" "$BIN_DIR/MASTER_MEMORY_UNIT_IMC"
 
 # Qt frontend: standalone build (needs PKG_CONFIG_PATH for Qt6)
 if [ -d "$SOURCE_DIR/QT_QML" ]; then
@@ -157,4 +160,4 @@ PY
     fi
 fi
 
-echo "BUILD OK -> $BIN_DIR/MEMORY_UNIT, $BIN_DIR/MASTER_MEMORY_UNIT, $BIN_DIR/MASTER_SHORT_MEMORY_UNIT"
+echo "BUILD OK -> $BIN_DIR/MEMORY_UNIT, $BIN_DIR/MASTER_MEMORY_UNIT, $BIN_DIR/MASTER_SHORT_MEMORY_UNIT, $BIN_DIR/MASTER_MEMORY_UNIT_IMC"

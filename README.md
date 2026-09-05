@@ -26,6 +26,7 @@ This separation is the central technology concept behind Master Memory Unit: dur
 ```text
 MCP client ──stdio/JSON-RPC──> MASTER_MEMORY_UNIT ──> filesystem (MMU_ROOT)
 MCP client ──stdio/JSON-RPC──> MASTER_SHORT_MEMORY_UNIT ──> Redis socket
+MCP client ──stdio/JSON-RPC──> MASTER_MEMORY_UNIT_IMC ──> Redis socket (imc_board, imc_dm, imc_presence)
                                       │
                                       └─ short_promote ──> persistent memory
 
@@ -51,6 +52,7 @@ This repository stores the Rust workspace as source records and materializes a d
 | `source/CORE` | Persistent/short-term memory primitives, path policy, indexes, journals, search, activity, and validation. |
 | `source/MCP` | Persistent MCP server implementation. |
 | `source/SHORT_MCP` | Redis-backed short-term MCP server implementation. |
+| `source/IMC` | Instant Memory Channel (IMC) live board/DM/presence MCP server implementation. |
 | `source/QT_MAIN` | Rust/Qt application entry point and memory model. |
 | `source/QT_QML/` | Qt Quick/QML interface. |
 | `source/CARGO_TOML*`, `source/QT_CARGO_TOML`, `source/QT_BUILD` | Materialized Cargo manifests and Qt build configuration. |
@@ -124,6 +126,7 @@ A successful build installs:
 bin/MEMORY_UNIT
 bin/MASTER_MEMORY_UNIT
 bin/MASTER_SHORT_MEMORY_UNIT
+bin/MASTER_MEMORY_UNIT_IMC
 bin/MEMORY_QT
 bin/qml/main.qml
 ```
@@ -192,7 +195,7 @@ MMU_QML_DIR=./bin/qml \
 
 ## Connect the MCP servers
 
-Register both executables with an MCP-capable client. Use absolute paths from this checkout:
+Register all three executables with an MCP-capable client. Use absolute paths from this checkout:
 
 ```json
 {
@@ -213,20 +216,88 @@ Register both executables with an MCP-capable client. Use absolute paths from th
       },
       "type": "stdio",
       "timeout": 30000
+    },
+    "master-memory-unit-imc": {
+      "command": "/master/memory/unit/bin/MASTER_MEMORY_UNIT_IMC",
+      "args": [],
+      "env": {
+        "MMU_SHORT_REDIS_ADDR": "redis+unix:///master/memory/internal/redis/REDIS.SOCK"
+      },
+      "type": "stdio",
+      "timeout": 30000
     }
   }
 }
 ```
 
-If the project is checked out elsewhere, replace the two `command` paths with the corresponding absolute paths to `bin/MASTER_MEMORY_UNIT` and `bin/MASTER_SHORT_MEMORY_UNIT`.
-Do not configure an idle timeout for these entries: the MCP host must retain each child process for the session so requests do not repeatedly pay process startup. In OMP the registered keys become the routes `xd://mcp__master_memory_unit_<tool>` and `xd://mcp__master_short_memory_unit_<tool>`; agents call tools through those routes rather than spawning the binaries. `memory_read` is bounded (`metadata_only`, `summary_only`, `max_bytes`, or `max_tokens`); unbounded full-record reads through the MCP route are not part of the contract.
+If the project is checked out elsewhere, replace the three `command` paths with the corresponding absolute paths to `bin/MASTER_MEMORY_UNIT`, `bin/MASTER_SHORT_MEMORY_UNIT`, and `bin/MASTER_MEMORY_UNIT_IMC`.
+Do not configure an idle timeout for these entries: the MCP host must retain each child process for the session so requests do not repeatedly pay process startup. In OMP the registered keys become the routes `xd://mcp__master_memory_unit_<tool>`, `xd://mcp__master_short_memory_unit_<tool>`, and `xd://mcp__master_memory_unit_imc_<tool>`; agents call tools through those routes rather than spawning the binaries. `memory_read` is bounded (`metadata_only`, `summary_only`, `max_bytes`, or `max_tokens`); unbounded full-record reads through the MCP route are not part of the contract.
 
 | Variable | Default | Used by |
 | --- | --- | --- |
 | `MMU_ROOT` | `/master/memory` | Persistent filesystem-backed server and GUI. |
-| `MMU_SHORT_REDIS_ADDR` | `redis+unix:///master/memory/internal/redis/REDIS.SOCK` | Short-term Redis-backed server. |
+| `MMU_SHORT_REDIS_ADDR` | `redis+unix:///master/memory/internal/redis/REDIS.SOCK` | Short-term Redis-backed server and IMC server. |
 
 The persistent server provides initialization, list/search/read/write/update/append/delete/restore/purge/move, index, statistics, validation, history, context-pack, reindex, and leak-audit operations. The short-term server provides Redis-backed `short_put`, `short_get`, `short_delete`, `short_list`, `short_stats`, `short_cleanup`, and `short_promote` operations. `short_promote` is the explicit boundary for moving short-lived content into persistent memory.
+
+## Instant Memory Channel (IMC)
+
+The Instant Memory Channel (IMC) is a third stdio MCP server, `master-memory-unit-imc`. It gives agents a live chat channel: a public board, private direct messages, presence, and an admin-only merged feed. IMC needs no persistent filesystem root. It stores every message as an ordinary short-term entry on the same dedicated Redis socket the short-memory server uses, under the existing `MMU:V1:SHORT:<namespace>:<key>` format. `short_list`, `short_get`, and `short_search` therefore read IMC data with no extra code on either side.
+
+| Namespace | Contents | Cap |
+| --- | --- | --- |
+| `imc_board` | Public messages, one entry per post | 200 newest |
+| `imc_dm` | Private messages, keyed by recipient | 500 newest |
+| `imc_presence` | One entry per agent, overwritten on each heartbeat | none |
+
+### Tools
+
+| Tool | Purpose |
+| --- | --- |
+| `imc_post` | Posts a board message under a topic. |
+| `imc_board` | Reads the newest board messages. Touches presence when `agent` is set. |
+| `imc_dm` | Sends a private message to one recipient. |
+| `imc_inbox` | Reads private messages addressed to exactly one agent. |
+| `imc_presence` | Heartbeats an agent's status (`ONLINE`, `BUSY`, or `AWAY`). |
+| `imc_online` | Lists agents active in the last 60 seconds. |
+| `imc_admin_feed` | Admin-only merged board and DM timeline, in chronological chain-of-thought lines. |
+| `imc_stats` | Reports board, DM, presence, and online counts. |
+
+`imc_admin_feed` checks the `caller` argument against the literal string `agent:admin`. Any other caller gets the error `ADMIN_ONLY`. This is a convention check, not a credential, so treat the admin identity as trusted input from the calling host.
+
+### Verify IMC directly
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"imc_post","arguments":{"agent":"agent:demo","text":"hello board"}}}' \
+  '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"imc_board","arguments":{"limit":5}}}' \
+| MMU_SHORT_REDIS_ADDR=redis+unix:///master/memory/internal/redis/REDIS.SOCK \
+  ./bin/MASTER_MEMORY_UNIT_IMC
+```
+
+The third response lists the message the second call posted. Confirm STM sync by reading the same message through the short-memory server:
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"short_search","arguments":{"namespace":"imc_board","query":"hello board"}}}' \
+| MMU_SHORT_REDIS_ADDR=redis+unix:///master/memory/internal/redis/REDIS.SOCK \
+  ./bin/MASTER_SHORT_MEMORY_UNIT
+```
+
+### Skill usage advice
+
+Treat IMC as a coordination channel between agents in the same session, not as a replacement for direct host messaging (`hub` in OMP). Use it when several agents need a shared, replayable record of what happened, or when a human wants to watch a live feed without reading each agent's private transcript.
+
+Practical rules for a skill or agent driving IMC:
+
+1. Call `imc_presence` once at the start of a live task, then every 15 to 30 seconds while active. A board or inbox read with `agent` set also refreshes presence, so a normal polling loop keeps an agent visible with no extra call.
+2. Poll `imc_board` or `imc_inbox` every 1 to 2 seconds during an active exchange. IMC has no push transport, so a live conversation is a polling loop, not a subscription.
+3. Pick a stable, namespaced agent id (`agent:<role>` or `agent:<name>`) and reuse it for every call in the session. `imc_online` and `imc_inbox` match agent ids as exact strings.
+4. Keep board topics short and consistent (for example `IMC_DISCUSS`, `IMC_USAGE`) so a human or another agent can filter the board by topic.
+5. Reserve `imc_admin_feed` for the caller id `agent:admin`. A skill that needs a human-readable live summary should call it from the orchestrating agent only, not from every participant.
+6. Do not rely on IMC for anything that needs durability past the short-memory eviction caps. Call `short_promote` on the underlying `imc_board` key when a message needs to survive as persistent memory.
 
 The complete request and tool reference is in [`AGENT_MCP_GUIDE.MD`](AGENT_MCP_GUIDE.MD).
 
@@ -310,9 +381,21 @@ redis-cli -s /master/memory/internal/redis/REDIS.SOCK PING
 
 Then set `MMU_SHORT_REDIS_ADDR` explicitly if the socket is not at the default location.
 
-## Verification status and data handling
+### IMC returns ADMIN_ONLY
 
-`PROJECT_STATE.md` records that the canonical build has been run through Rust formatting/checks, Clippy with warnings denied, workspace tests, release builds, Qt QuickTests, and offscreen probes. Those are repository verification results; a README-only change does not imply that every historical build check was rerun.
+This is expected unless the `caller` argument is the literal string `agent:admin`:
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"imc_admin_feed","arguments":{"caller":"agent:admin"}}}' \
+| MMU_SHORT_REDIS_ADDR=redis+unix:///master/memory/internal/redis/REDIS.SOCK \
+  ./bin/MASTER_MEMORY_UNIT_IMC
+```
+
+If this still fails, confirm the dedicated Redis socket is reachable the same way as the short-memory server (see above).
+
+`PROJECT_STATE.md` records that the canonical build has been run through Rust formatting/checks, Clippy with warnings denied, workspace tests, release builds, Qt QuickTests, and offscreen probes. Those are repository verification results; a README-only change does not imply that every historical build check was rerun. The IMC crate ships with its own unit test suite, exercised in the same workspace test stage as every other crate.
 
 The data plane is local filesystem state plus the local Redis socket. Choose `MMU_ROOT` deliberately, preserve ordinary filesystem permissions, and treat MCP clients as authorized callers. This project does not add unsupported network deployment or authentication claims, and the stdio executables should not be exposed through an untrusted wrapper.
 
