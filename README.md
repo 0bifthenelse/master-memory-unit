@@ -59,7 +59,6 @@ This repository stores the Rust workspace as source records and materializes a d
 | `bin/` | Installed release executables and, after a successful Qt build, `bin/qml/`. |
 | `config/` | Local configuration material used by the project. |
 | `AGENT_MCP_GUIDE.MD` | Full MCP protocol, tool, environment, and request reference. |
-| `PROJECT_STATE.md` | Current architecture and verification history. |
 
 There is intentionally no promise of a conventional root `Cargo.toml` with checked-out `crates/` directories. Use `./source/BUILD` from the repository root.
 
@@ -395,7 +394,7 @@ printf '%s\n' \
 
 If this still fails, confirm the dedicated Redis socket is reachable the same way as the short-memory server (see above).
 
-`PROJECT_STATE.md` records that the canonical build has been run through Rust formatting/checks, Clippy with warnings denied, workspace tests, release builds, Qt QuickTests, and offscreen probes. Those are repository verification results; a README-only change does not imply that every historical build check was rerun. The IMC crate ships with its own unit test suite, exercised in the same workspace test stage as every other crate.
+The repository records that the canonical build has been run through Rust formatting/checks, Clippy with warnings denied, workspace tests, release builds, Qt QuickTests, and offscreen probes. Those are repository verification results; a README-only change does not imply that every historical build check was rerun. The IMC crate ships with its own unit test suite, exercised in the same workspace test stage as every other crate.
 
 The data plane is local filesystem state plus the local Redis socket. Choose `MMU_ROOT` deliberately, preserve ordinary filesystem permissions, and treat MCP clients as authorized callers. This project does not add unsupported network deployment or authentication claims, and the stdio executables should not be exposed through an untrusted wrapper.
 
