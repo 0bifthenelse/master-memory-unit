@@ -2036,9 +2036,16 @@ fn rebuild_indexes_recursive(
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if relative.as_os_str().is_empty()
+        // The root and nested stores (a directory owning `internal/`) keep
+        // their operational namespaces out of the INDEX tree.
+        if (relative.as_os_str().is_empty() || dir.join("internal").is_dir())
             && mmu_core::default_skip_top_level_dirs().contains(&name.as_str())
         {
+            continue;
+        }
+        // Like regenerate_index: directories with non-canonical names (e.g. a
+        // nested store such as `ccunit-remote`) are not namespaces here.
+        if !mmu_core::is_valid_dir_name(&name) || !mmu_core::is_singular_name(&name) {
             continue;
         }
         let child = relative.join(&name);
