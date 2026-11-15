@@ -6,21 +6,21 @@ This guide documents how coding agents connect to and use the memory MCP servers
 
 ### master-memory-unit
 
-Authoritative persistent long-term memory stored beneath `/master/memory`.
+Authoritative persistent long-term memory stored beneath `/master/storage/alpha/memory`.
 
-- **Executable:** `/master/memory/unit/bin/MASTER_MEMORY_UNIT`
+- **Executable:** `/master/storage/alpha/repository/master/memory/bin/MASTER_MEMORY_UNIT`
 - **Protocol:** Newline-delimited JSON-RPC 2.0 over stdio
-- **Memory root:** `/master/memory`
-- **Reserved (inaccessible):** `/master/memory/unit`
+- **Memory root:** `/master/storage/alpha/memory`
+- **Reserved (inaccessible):** the `unit` namespace
 
 ### master-short-memory-unit
 
 Redis-backed short-term memory and reusable context cache.
 
-- **Executable:** `/master/memory/unit/bin/MASTER_SHORT_MEMORY_UNIT`
+- **Executable:** `/master/storage/alpha/repository/master/memory/bin/MASTER_SHORT_MEMORY_UNIT`
 - **Protocol:** Newline-delimited JSON-RPC 2.0 over stdio
-- **Redis endpoint:** `redis+unix:///master/memory/internal/redis/REDIS.SOCK`
-- **Redis limits:** 8 GB maxmemory, allkeys-lru eviction, no persistence
+- **Redis endpoint:** `redis+unix:///run/mmu-stm/REDIS.SOCK`
+- **Redis limits:** 512 MB maxmemory, allkeys-lru eviction, RDB snapshots in `/master/storage/alpha/memory-short`
 
 ## AGENT CONFIGURATION
 
@@ -30,18 +30,18 @@ Register both servers in your MCP configuration:
 {
   "mcpServers": {
     "master-memory-unit": {
-      "command": "/master/memory/unit/bin/MASTER_MEMORY_UNIT",
+      "command": "/master/storage/alpha/repository/master/memory/bin/MASTER_MEMORY_UNIT",
       "args": [],
-      "env": { "MMU_ROOT": "/master/memory" },
+      "env": { "MMU_ROOT": "/master/storage/alpha/memory" },
       "type": "stdio",
       "timeout": 30000
     },
     "master-short-memory-unit": {
-      "command": "/master/memory/unit/bin/MASTER_SHORT_MEMORY_UNIT",
+      "command": "/master/storage/alpha/repository/master/memory/bin/MASTER_SHORT_MEMORY_UNIT",
       "args": [],
       "env": {
-        "MMU_ROOT": "/master/memory",
-        "MMU_SHORT_REDIS_ADDR": "redis+unix:///master/memory/internal/redis/REDIS.SOCK"
+        "MMU_ROOT": "/master/storage/alpha/memory",
+        "MMU_SHORT_REDIS_ADDR": "redis+unix:///run/mmu-stm/REDIS.SOCK"
       },
       "type": "stdio",
       "timeout": 30000
@@ -56,34 +56,34 @@ In OMP these registrations expose the routes `xd://mcp__master_memory_unit_<tool
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MMU_ROOT` | `/master/memory` | Persistent memory root |
-| `MMU_SHORT_REDIS_ADDR` | `redis+unix:///master/memory/internal/redis/REDIS.SOCK` | Redis address for short-term memory |
+| `MMU_ROOT` | `/master/storage/alpha/memory` | Persistent memory root |
+| `MMU_SHORT_REDIS_ADDR` | `redis+unix:///run/mmu-stm/REDIS.SOCK` | Redis address for short-term memory |
 
 ## VERIFYING THE SERVERS
 
 Check each server is running:
 
 ```bash
-echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | /master/memory/unit/bin/MASTER_MEMORY_UNIT
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | /master/storage/alpha/repository/master/memory/bin/MASTER_MEMORY_UNIT
 # Expected: {"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"master-memory-unit","version":"0.1.0"}}}
 ```
 
 Check Redis availability:
 
 ```bash
-redis-cli -s /master/memory/internal/redis/REDIS.SOCK PING
+redis-cli -s /run/mmu-stm/REDIS.SOCK PING
 # Expected: PONG
 ```
 
 ## HARD RULE: RESERVED DIRECTORY
 
-The `/master/memory/unit` directory is application infrastructure. It is NEVER accessible through memory operations.
+The `unit` namespace under the memory root is reserved. It is NEVER accessible through memory operations.
 
-- `/master/memory/unit` is rejected with RESERVED_PATH error
-- Any path beneath `/master/memory/unit` is rejected with RESERVED_PATH error
-- Paths like `/master/memory/unit/source/CORE` are rejected
-- Symlinks resolving into `/master/memory/unit` are rejected
-- `/master/memory/unit-backup` IS valid (not the same directory)
+- `unit` is rejected with RESERVED_PATH error
+- Any path beneath `unit/` is rejected with RESERVED_PATH error
+- Paths like `unit/source/CORE` are rejected
+- Symlinks resolving into `<root>/unit` are rejected
+- `unit_backup` IS valid (not the same directory)
 
 **Valid memory path examples:**
 - `blockchain/security/audit/REENTRANCY`

@@ -86,17 +86,17 @@ pkg-config --modversion Qt6Quick Qt6QuickControls2
 For short-term memory, the default Redis endpoint is:
 
 ```text
-redis+unix:///master/memory/internal/redis/REDIS.SOCK
+redis+unix:///run/mmu-stm/REDIS.SOCK
 ```
 
 Check it with:
 
 ```sh
-redis-cli -s /master/memory/internal/redis/REDIS.SOCK PING
+redis-cli -s /run/mmu-stm/REDIS.SOCK PING
 # Expected: PONG
 ```
 
-Redis is not required for persistent-only operations. Override the endpoint with `MMU_SHORT_REDIS_ADDR`. The persistent root is controlled by `MMU_ROOT`, which defaults to `/master/memory`.
+Redis is not required for persistent-only operations. Override the endpoint with `MMU_SHORT_REDIS_ADDR`. The persistent root is controlled by `MMU_ROOT`, which defaults to `/master/storage/alpha/memory`. Short-term Redis runs as `mmu-stm.service` with 512 MB maxmemory and RDB snapshots in `/master/storage/alpha/memory-short`.
 
 The GUI selects Wayland automatically when `WAYLAND_DISPLAY` is present and `QT_QPA_PLATFORM` has not already been set. For a headless check, explicitly use `QT_QPA_PLATFORM=offscreen` and `QT_QUICK_BACKEND=software`. `MMU_QML_DIR` selects the QML directory; by default the executable looks for a `qml` directory beside itself.
 
@@ -147,14 +147,14 @@ mkdir -p /tmp/mmu-demo
 MMU_ROOT=/tmp/mmu-demo ./bin/MEMORY_QT
 ```
 
-A real deployment should choose a deliberate writable root and protect it with normal filesystem permissions. Do not point a test run at `/master/memory` unless you intend to inspect or modify that data.
+A real deployment should choose a deliberate writable root and protect it with normal filesystem permissions. Do not point a test run at `/master/storage/alpha/memory` unless you intend to inspect or modify that data.
 
 ## Run the Qt GUI
 
 Production launch:
 
 ```sh
-MMU_ROOT=/master/memory ./bin/MEMORY_QT
+MMU_ROOT=/master/storage/alpha/memory ./bin/MEMORY_QT
 ```
 
 Disposable launch:
@@ -200,27 +200,27 @@ Register all three executables with an MCP-capable client. Use absolute paths fr
 {
   "mcpServers": {
     "master-memory-unit": {
-      "command": "/master/memory/unit/bin/MASTER_MEMORY_UNIT",
+      "command": "/master/storage/alpha/repository/master/memory/bin/MASTER_MEMORY_UNIT",
       "args": [],
-      "env": { "MMU_ROOT": "/master/memory" },
+      "env": { "MMU_ROOT": "/master/storage/alpha/memory" },
       "type": "stdio",
       "timeout": 30000
     },
     "master-short-memory-unit": {
-      "command": "/master/memory/unit/bin/MASTER_SHORT_MEMORY_UNIT",
+      "command": "/master/storage/alpha/repository/master/memory/bin/MASTER_SHORT_MEMORY_UNIT",
       "args": [],
       "env": {
-        "MMU_ROOT": "/master/memory",
-        "MMU_SHORT_REDIS_ADDR": "redis+unix:///master/memory/internal/redis/REDIS.SOCK"
+        "MMU_ROOT": "/master/storage/alpha/memory",
+        "MMU_SHORT_REDIS_ADDR": "redis+unix:///run/mmu-stm/REDIS.SOCK"
       },
       "type": "stdio",
       "timeout": 30000
     },
     "master-memory-unit-imc": {
-      "command": "/master/memory/unit/bin/MASTER_MEMORY_UNIT_IMC",
+      "command": "/master/storage/alpha/repository/master/memory/bin/MASTER_MEMORY_UNIT_IMC",
       "args": [],
       "env": {
-        "MMU_SHORT_REDIS_ADDR": "redis+unix:///master/memory/internal/redis/REDIS.SOCK"
+        "MMU_SHORT_REDIS_ADDR": "redis+unix:///run/mmu-stm/REDIS.SOCK"
       },
       "type": "stdio",
       "timeout": 30000
@@ -234,8 +234,8 @@ Do not configure an idle timeout for these entries: the MCP host must retain eac
 
 | Variable | Default | Used by |
 | --- | --- | --- |
-| `MMU_ROOT` | `/master/memory` | Persistent filesystem-backed server and GUI. |
-| `MMU_SHORT_REDIS_ADDR` | `redis+unix:///master/memory/internal/redis/REDIS.SOCK` | Short-term Redis-backed server and IMC server. |
+| `MMU_ROOT` | `/master/storage/alpha/memory` | Persistent filesystem-backed server and GUI. |
+| `MMU_SHORT_REDIS_ADDR` | `redis+unix:///run/mmu-stm/REDIS.SOCK` | Short-term Redis-backed server and IMC server. |
 
 The persistent server provides initialization, list/search/read/write/update/append/delete/restore/purge/move, index, statistics, validation, history, context-pack, reindex, and leak-audit operations. The short-term server provides Redis-backed `short_put`, `short_get`, `short_delete`, `short_list`, `short_stats`, `short_cleanup`, and `short_promote` operations. `short_promote` is the explicit boundary for moving short-lived content into persistent memory.
 
@@ -271,7 +271,7 @@ printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"imc_post","arguments":{"agent":"agent:demo","text":"hello board"}}}' \
   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"imc_board","arguments":{"limit":5}}}' \
-| MMU_SHORT_REDIS_ADDR=redis+unix:///master/memory/internal/redis/REDIS.SOCK \
+| MMU_SHORT_REDIS_ADDR=redis+unix:///run/mmu-stm/REDIS.SOCK \
   ./bin/MASTER_MEMORY_UNIT_IMC
 ```
 
@@ -281,7 +281,7 @@ The third response lists the message the second call posted. Confirm STM sync by
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"short_search","arguments":{"namespace":"imc_board","query":"hello board"}}}' \
-| MMU_SHORT_REDIS_ADDR=redis+unix:///master/memory/internal/redis/REDIS.SOCK \
+| MMU_SHORT_REDIS_ADDR=redis+unix:///run/mmu-stm/REDIS.SOCK \
   ./bin/MASTER_SHORT_MEMORY_UNIT
 ```
 
@@ -334,7 +334,7 @@ If either module is missing, install the matching Qt 6 development components fo
 Run:
 
 ```sh
-redis-cli -s /master/memory/internal/redis/REDIS.SOCK PING
+redis-cli -s /run/mmu-stm/REDIS.SOCK PING
 ```
 
 If it does not return `PONG`, start/configure the project’s Redis service or set `MMU_SHORT_REDIS_ADDR` to the authorized Redis endpoint. Persistent-only MCP operations do not require Redis.
@@ -375,7 +375,7 @@ Check both the executable and Redis endpoint:
 
 ```sh
 test -x ./bin/MASTER_SHORT_MEMORY_UNIT && echo 'short server present'
-redis-cli -s /master/memory/internal/redis/REDIS.SOCK PING
+redis-cli -s /run/mmu-stm/REDIS.SOCK PING
 ```
 
 Then set `MMU_SHORT_REDIS_ADDR` explicitly if the socket is not at the default location.
@@ -388,7 +388,7 @@ This is expected unless the `caller` argument is the literal string `agent:admin
 printf '%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"imc_admin_feed","arguments":{"caller":"agent:admin"}}}' \
-| MMU_SHORT_REDIS_ADDR=redis+unix:///master/memory/internal/redis/REDIS.SOCK \
+| MMU_SHORT_REDIS_ADDR=redis+unix:///run/mmu-stm/REDIS.SOCK \
   ./bin/MASTER_MEMORY_UNIT_IMC
 ```
 

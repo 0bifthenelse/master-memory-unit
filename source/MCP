@@ -1,7 +1,8 @@
 use mmu_core::{
     build_context_pack, normalize_human_readable, normalize_record_input, normalize_tags,
-    regenerate_index, ActivityEventType, ActivityPublisher, ActivityScope, IndexFile, MemoryRecord,
-    MemoryStore, NormalizedRecordInput, OpIdGen, PathPolicy, SearchIndex, SearchSnapshot,
+    regenerate_index, resolve_input_path, update_index_for_record, ActivityEventType,
+    ActivityPublisher, ActivityScope, IndexFile, MemoryRecord, MemoryStore, NormalizedRecordInput,
+    OpIdGen, PathPolicy, SearchIndex, SearchSnapshot, DEFAULT_MEMORY_ROOT,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -83,7 +84,6 @@ impl LastReadTracker {
 fn normalization_json(normalized: &NormalizedRecordInput) -> Value {
     json!({
         "changed": normalized.changed,
-        "uppercase_code_point_count": normalized.uppercase_code_point_count,
         "literal_u2014_count": normalized.literal_u2014_count,
         "em_dash_entity_count": normalized.em_dash_entity_count,
         "protected_token_count": normalized.protected_token_count,
@@ -118,7 +118,19 @@ struct RevisionedWrite {
     agent: String,
     action: &'static str,
     replacement_tags: Option<String>,
+    task: Option<mmu_core::persistent::TaskUpdate>,
 }
+
+/// Search-visible paths: first component is not internal, trash or unit.
+fn search_visible(path: &str) -> bool {
+    !matches!(
+        path.split('/').next().unwrap_or_default(),
+        "internal" | "trash" | "unit"
+    )
+}
+
+const TASK_CLEANUP_STAMP: &str = "TASK_CLEANUP_LAST";
+const TASK_CLEANUP_INTERVAL_SECONDS: i64 = 24 * 3600;
 
 
 
@@ -248,19 +260,65 @@ impl McpHandler {
 
 
     }
-    fn invalidate_search(&self) {
+    /// Applies a known mutation to the published search index instead of
+    /// discarding it. `expected_bumps` is how many times the store generation
+    /// advanced for this mutation; any other observed advance means another
+    /// writer interleaved, so the published state is dropped.
+    fn apply_search_delta(
+        &self,
+        g_before: u64,
+        expected_bumps: u64,
+        changes: Vec<(String, Option<MemoryRecord>)>,
+    ) {
+        let _rebuild_guard = self
+            .search_rebuild_lock
+            .lock()
+            .expect("search rebuild lock poisoned");
+        let g_after = self.store.search_generation().ok();
         let mut state = self.search_state.lock().expect("search state poisoned");
-        state.index = None;
-        state.source = None;
+        let current = match (&state.index, g_after) {
+            (Some(index), Some(after))
+                if state.generation == g_before && after == g_before + expected_bumps =>
+            {
+                Some((index.clone(), after))
+            }
+            _ => None,
+        };
+        let Some((index, after)) = current else {
+            state.index = None;
+            state.source = None;
+            return;
+        };
+        let mut next = (*index).clone();
+        for (path, record) in changes.into_iter().filter(|(path, _)| search_visible(path)) {
+            match record {
+                Some(record) => next.upsert_record(&path, &record),
+                None => next.remove_path(&path),
+            }
+        }
+        let search_dir = self.store.root().join("internal").join("search");
+        if let Err(error) = fs::create_dir_all(&search_dir)
+            .and_then(|()| SearchSnapshot::new(after, next.clone()).save(&search_dir))
+        {
+            eprintln!("[master-memory-unit] search snapshot save failed: {error}");
+        }
+        state.index = Some(Arc::new(next));
+        state.generation = after;
+        state.source = Some("memory");
     }
-    /// Rejects paths that target the reserved /master/memory/unit directory
-    /// or any path beneath it. Uses string-based comparison so it works for
-    /// paths that may not yet exist on disk (e.g., new write targets).
+
+    fn search_generation_now(&self) -> u64 {
+        self.store.search_generation().unwrap_or(u64::MAX)
+    }
+
+    /// Rejects paths that target the reserved `unit` namespace or any path
+    /// beneath it. Uses string-based comparison so it works for paths that
+    /// may not yet exist on disk (e.g., new write targets).
     fn check_not_reserved(&self, path: &str) -> Result<(), String> {
         let normalized = path.trim_matches('/');
         if normalized == "unit" || normalized.starts_with("unit/") {
             return Err(format!(
-                "RESERVED_PATH: path '{}' targets the reserved /master/memory/unit directory. This directory is application infrastructure not accessible through memory operations.",
+                "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace.",
                 path
             ));
         }
@@ -269,8 +327,8 @@ impl McpHandler {
         if full_path.exists() {
             if let Err(e) = self.policy.check_memory_path(&full_path) {
                 return Err(format!(
-                    "RESERVED_PATH: {}. The /master/memory/unit directory is application infrastructure.",
-                    e
+                    "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace. {}",
+                    path, e
                 ));
             }
         }
@@ -283,7 +341,7 @@ impl McpHandler {
         let normalized = namespace.trim_matches('/');
         if normalized == "unit" || normalized.starts_with("unit/") {
             return Err(format!(
-                "RESERVED_PATH: namespace '{}' targets the reserved /master/memory/unit directory.",
+                "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace.",
                 namespace
             ));
         }
@@ -292,8 +350,8 @@ impl McpHandler {
             if full_path.exists() {
                 if let Err(e) = self.policy.check_memory_path(&full_path) {
                     return Err(format!(
-                        "RESERVED_PATH: {}. The /master/memory/unit directory is application infrastructure.",
-                        e
+                        "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace. {}",
+                        namespace, e
                     ));
                 }
             }
@@ -310,7 +368,7 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_list",
-                "description": "List direct children of a namespace, regenerating and returning its INDEX aggregate. The /master/memory/unit reserved directory is never listed.",
+                "description": "List direct children of a namespace, regenerating and returning its INDEX aggregate. The reserved unit namespace is never listed.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -332,12 +390,14 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_search",
-                "description": "Ranked lexical search over stored memory content. Returns compact summaries and bounded snippets, not full records.",
+                "description": "Ranked search over record paths, summaries, tags and content. Path and project names match. Use namespace_filter to scope to a project.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
                         "tag_filter": {"type": "string"},
+                        "namespace_filter": {"type": "string"},
+                        "include_content": {"type": "boolean", "default": false},
                         "max_results": {"type": "integer", "default": 10},
                         "cursor": {"type": "integer", "default": 0}
                     },
@@ -346,15 +406,15 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_context_pack",
-                "description": "Builds a minimal ranked, deduplicated, token-budgeted context pack of verbatim excerpts for a query.",
+                "description": "Builds a ranked, deduplicated, token-budgeted context pack of full records for a query.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": {"type": "string"},
                         "tag_filter": {"type": "string"},
                         "namespace_filter": {"type": "string"},
-                        "max_tokens": {"type": "integer", "default": 500},
-                        "max_results": {"type": "integer", "default": 10}
+                        "max_tokens": {"type": "integer", "default": 2000},
+                        "max_results": {"type": "integer", "default": 8}
                     },
                     "required": ["query"]
                 }
@@ -378,7 +438,7 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_write",
-                "description": "Creates a new memory record at the given canonical path. Fails if the record already exists (use memory_update to mutate).",
+                "description": "Creates a new memory record at the given canonical path. Fails if the record already exists (use memory_update to mutate). Content is capped at 500 tokens.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -386,7 +446,10 @@ impl McpHandler {
                         "summary": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "content": {"type": "string"},
-                        "agent": {"type": "string"}
+                        "agent": {"type": "string"},
+                        "type": {"type": "string", "enum": ["memory", "task"], "default": "memory"},
+                        "status": {"type": "string", "enum": ["open", "done", "cancelled"]},
+                        "date": {"type": "string", "description": "YYYY-MM-DD due or review date"}
                     },
                     "required": ["path", "summary", "content", "agent"]
                 }
@@ -407,7 +470,7 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_update",
-                "description": "Replaces an existing record's content under optimistic concurrency. On revision conflict returns the current revision and hash instead of overwriting.",
+                "description": "Replaces an existing record's content under optimistic concurrency. On revision conflict returns the current revision and hash instead of overwriting. type/status/date convert or update task records.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -415,7 +478,10 @@ impl McpHandler {
                         "expected_revision": {"type": "integer"},
                         "content": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
-                        "agent": {"type": "string"}
+                        "agent": {"type": "string"},
+                        "type": {"type": "string", "enum": ["memory", "task"]},
+                        "status": {"type": "string", "enum": ["open", "done", "cancelled"]},
+                        "date": {"type": "string", "description": "YYYY-MM-DD due or review date"}
                     },
                     "required": ["path", "expected_revision", "content", "agent"]
                 }
@@ -434,7 +500,7 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_delete",
-                "description": "Moves a record to /master/memory/trash, preserving its namespace path so it can be restored.",
+                "description": "Moves a record to trash/ inside the memory root, preserving its namespace path so it can be restored.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -491,7 +557,7 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_normalize",
-                "description": "Transactional uppercase and em-dash normalization of explicitly supplied memory namespaces.",
+                "description": "Transactional em-dash normalization of explicitly supplied memory namespaces.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -540,12 +606,23 @@ impl McpHandler {
             }),
             json!({
                 "name": "memory_leak_audit",
-                "description": "Scans known risk directories (home, XDG cache/data, /tmp, /var/tmp, /var/cache, /var/lib, or an explicit list) for files matching this project's memory-record content markers that live outside /master/memory. Returns any hits found; an empty list is a real negative result, never fabricated.",
+                "description": "Scans known risk directories (home, XDG cache/data, /tmp, /var/tmp, /var/cache, /var/lib, or an explicit list) for files matching this project's memory-record content markers that live outside the memory root. Returns any hits found; an empty list is a real negative result, never fabricated.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "scan_dirs": {"type": "array", "items": {"type": "string"}, "description": "Override the default risk-directory list"},
                         "max_depth": {"type": "integer", "default": 6}
+                    },
+                    "required": []
+                }
+            }),
+            json!({
+                "name": "memory_task_cleanup",
+                "description": "Trashes expired task records: done/cancelled 7 days after last write, open 14 days past DATE.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "dry_run": {"type": "boolean", "default": false}
                     },
                     "required": []
                 }
@@ -572,7 +649,20 @@ impl McpHandler {
             .and_then(Value::as_str)
             .ok_or_else(|| (-32602, "missing tool name".to_string()))?;
         let empty = json!({});
-        let args = params.get("arguments").unwrap_or(&empty);
+        let raw_args = params.get("arguments").unwrap_or(&empty);
+        let canonical_args = match canonicalize_path_args(name, raw_args) {
+            Ok(args) => args,
+            Err(message) => {
+                return Ok(json!({
+                    "content": [{"type": "text", "text": message}],
+                    "isError": true
+                }))
+            }
+        };
+        let args = &canonical_args;
+        if name != "memory_task_cleanup" {
+            self.run_periodic_task_cleanup();
+        }
         let request_sequence = self.last_read.begin_request();
         let start_paths = activity_for_start(name, args);
         let _scopes: Vec<ActivityScope> = start_paths
@@ -603,6 +693,7 @@ impl McpHandler {
             "memory_stats" => self.tool_memory_stats(args),
             "memory_history" => self.tool_memory_history(args),
             "memory_leak_audit" => self.tool_memory_leak_audit(args),
+            "memory_task_cleanup" => self.tool_memory_task_cleanup(args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
 
@@ -647,7 +738,7 @@ impl McpHandler {
             "authoritative": true,
             "deterministic": true,
             "ai_used": false,
-            "short_memory_endpoint": std::env::var("MMU_SHORT_REDIS_ADDR").unwrap_or_else(|_| "redis+unix:///master/memory/internal/redis/REDIS.SOCK".to_string()),
+            "short_memory_endpoint": std::env::var("MMU_SHORT_REDIS_ADDR").unwrap_or_else(|_| "redis+unix:///run/mmu-stm/REDIS.SOCK".to_string()),
             "last_read": self.last_read.as_json(),
         }))
     }
@@ -691,6 +782,11 @@ impl McpHandler {
     fn tool_memory_search(&self, args: &Value) -> Result<Value, String> {
         let query = arg_str(args, "query")?;
         let tag_filter = args.get("tag_filter").and_then(Value::as_str);
+        let namespace_filter = args.get("namespace_filter").and_then(Value::as_str);
+        let include_content = args
+            .get("include_content")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let max_results = args
             .get("max_results")
             .and_then(Value::as_u64)
@@ -698,19 +794,32 @@ impl McpHandler {
         let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
 
         let (index, index_source, index_generation) = self.fresh_search_state()?;
-        let results = index.search_ranked(&query, tag_filter, max_results, cursor);
+        let results = index.search_ranked(&query, tag_filter, namespace_filter, max_results, cursor);
 
         Ok(json!({
             "index_generation": index_generation,
             "index_source": index_source,
-            "hits": results.hits.iter().map(|h| json!({
-                "path": h.path,
-                "score": h.score,
-                "summary": h.summary,
-                "tags": h.tags,
-                "revision": h.revision,
-                "snippet": h.snippet,
-            })).collect::<Vec<_>>(),
+            "hits": results.hits.iter().map(|h| {
+                let mut hit = json!({
+                    "path": h.path,
+                    "score": h.score,
+                    "summary": h.summary,
+                    "tags": h.tags,
+                    "revision": h.revision,
+                    "snippet": h.snippet,
+                    "type": h.record_type,
+                });
+                if h.record_type == "TASK" {
+                    hit["status"] = json!(h.status);
+                    hit["date"] = json!(h.date);
+                }
+                if include_content {
+                    if let Some(meta) = index.exact_path(&h.path) {
+                        hit["content"] = json!(meta.content);
+                    }
+                }
+                hit
+            }).collect::<Vec<_>>(),
             "next_cursor": results.next_cursor,
             "truncated": results.truncated,
         }))
@@ -723,11 +832,11 @@ impl McpHandler {
         let max_tokens = args
             .get("max_tokens")
             .and_then(Value::as_u64)
-            .unwrap_or(500);
+            .unwrap_or(2000);
         let max_results = args
             .get("max_results")
             .and_then(Value::as_u64)
-            .unwrap_or(10) as usize;
+            .unwrap_or(8) as usize;
 
         let (index, index_source, index_generation) = self.fresh_search_state()?;
         let pack = build_context_pack(
@@ -747,14 +856,24 @@ impl McpHandler {
             "estimated_tokens": pack.estimated_tokens,
             "dependency_fingerprint": pack.dependency_fingerprint,
             "created_at": pack.created_at,
-            "chunks": pack.chunks.iter().map(|c| json!({
-                "path": c.path,
-                "revision": c.revision,
-                "content_sha256": c.content_sha256,
-                "summary": c.summary,
-                "excerpt": c.excerpt,
-                "token_estimate": c.token_estimate,
-            })).collect::<Vec<_>>(),
+            "chunks": pack.chunks.iter().map(|c| {
+                let mut chunk = json!({
+                    "path": c.path,
+                    "revision": c.revision,
+                    "content_sha256": c.content_sha256,
+                    "summary": c.summary,
+                    "excerpt": c.excerpt,
+                    "token_estimate": c.token_estimate,
+                });
+                if let Some(meta) = index.exact_path(&c.path) {
+                    chunk["type"] = json!(meta.record_type);
+                    if meta.record_type == "TASK" {
+                        chunk["status"] = json!(meta.status);
+                        chunk["date"] = json!(meta.date);
+                    }
+                }
+                chunk
+            }).collect::<Vec<_>>(),
         }))
     }
 
@@ -788,7 +907,7 @@ impl McpHandler {
             .read_record_with_touch(Path::new(&path), "agent:mcp", expected_revision)
             .map_err(|e| e.to_string())?;
 
-        let base = json!({
+        let mut base = json!({
             "path": record.path,
             "revision": record.revision,
             "summary": record.summary,
@@ -799,7 +918,12 @@ impl McpHandler {
             "last_read": record.last_read,
             "last_read_by": record.last_read_by,
             "last_write": record.last_write,
+            "type": record.record_type,
         });
+        if record.record_type == "TASK" {
+            base["status"] = json!(record.status);
+            base["date"] = json!(record.date);
+        }
 
         if metadata_only {
             return Ok(base);
@@ -855,6 +979,29 @@ impl McpHandler {
                     .join(",")
             })
             .unwrap_or_default();
+        let task = task_args(args)?;
+        let (record_type, status, date) = match task {
+            Some((kind, status, date)) if kind == "task" => {
+                let (Some(status), Some(date)) = (status, date) else {
+                    return Err(
+                        "INVALID_TASK: status must be open|done|cancelled and date YYYY-MM-DD"
+                            .to_string(),
+                    );
+                };
+                let (status, date) = mmu_core::validate_task_fields(&status, &date)?;
+                ("TASK", Some(status), Some(date))
+            }
+            Some((kind, status, date)) if kind.is_empty() || kind == "memory" => {
+                if status.is_some() || date.is_some() {
+                    return Err("INVALID_TASK: status/date only apply to type task".to_string());
+                }
+                ("MEMORY", None, None)
+            }
+            Some((kind, _, _)) => {
+                return Err(format!("INVALID_TASK: unknown type '{kind}', expected memory|task"))
+            }
+            None => ("MEMORY", None, None),
+        };
         let normalized =
             normalize_record_input(&path, &summary, &content).map_err(|e| e.to_string())?;
 
@@ -864,26 +1011,34 @@ impl McpHandler {
             ));
         }
 
-        let record = MemoryRecord::new(
+        let mut record = MemoryRecord::new(
             path.clone(),
             agent,
             normalized.summary.clone(),
             normalize_tags(&tags),
             normalized.content.clone(),
         );
+        record.record_type = record_type.to_string();
+        record.status = status;
+        record.date = date;
+        let g_before = self.search_generation_now();
         self.store
             .write_record_atomic(Path::new(&path), &record)
             .map_err(|e| e.to_string())?;
 
-        let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
-        mmu_core::update_index_and_ancestors(&self.store, dir).map_err(|e| e.to_string())?;
-        self.invalidate_search();
+        self.after_mutation(
+            g_before,
+            &[&path],
+            vec![(path.clone(), Some(record.clone()))],
+            None,
+        )?;
 
         Ok(json!({
             "path": record.path,
             "revision": record.revision,
             "content_sha256": record.content_sha256,
             "token_estimate": record.token_estimate,
+            "type": record.record_type,
             "normalization": normalization_json(&normalized),
             "action": "created",
         }))
@@ -898,24 +1053,32 @@ impl McpHandler {
             agent,
             action,
             replacement_tags,
+            task,
         } = params;
+        let g_before = self.search_generation_now();
         match self.store.write_with_expected_revision_and_tags(
             Path::new(&path),
             expected_revision,
             new_content,
             &agent,
             replacement_tags,
+            task,
         ) {
             Ok(record) => {
-                let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
-                mmu_core::update_index_and_ancestors(&self.store, dir)
-                    .map_err(|e| e.to_string())?;
-                self.invalidate_search();
+                self.after_mutation(
+                    g_before,
+                    &[&path],
+                    vec![(path.clone(), Some(record.clone()))],
+                    None,
+                )?;
                 Ok(json!({
                     "path": record.path,
                     "revision": record.revision,
                     "content_sha256": record.content_sha256,
                     "token_estimate": record.token_estimate,
+                    "type": record.record_type,
+                    "status": record.status,
+                    "date": record.date,
                     "normalization": normalization_json(&normalized),
                     "action": action,
                 }))
@@ -949,6 +1112,8 @@ impl McpHandler {
             .read_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
         let new_content = format!("{}{}", current.content, text);
+        mmu_core::persistent::check_record_size(Path::new(&path), &new_content)
+            .map_err(|e| e.to_string())?;
         let normalized =
             normalize_record_input(&path, &current.summary, &new_content).map_err(|e| e.to_string())?;
 
@@ -960,6 +1125,7 @@ impl McpHandler {
             agent,
             action: "appended",
             replacement_tags: None,
+            task: None,
         })
     }
 
@@ -987,6 +1153,7 @@ impl McpHandler {
                 )
             })
             .transpose()?;
+        let task = task_args(args)?;
         let current = self
             .store
             .read_record(Path::new(&path))
@@ -1002,15 +1169,27 @@ impl McpHandler {
             agent,
             action: "updated",
             replacement_tags,
+            task,
         })
     }
 
-    fn reindex_affected_namespaces(&self, paths: &[&str]) -> Result<(), String> {
-        for path in paths {
-            let dir = Path::new(path).parent().unwrap_or(Path::new(""));
-            mmu_core::update_index_and_ancestors(&self.store, dir).map_err(|e| e.to_string())?;
+    /// Incrementally refreshes INDEX files for `index_paths` and applies the
+    /// search delta. `expected_bumps` defaults to one generation advance when
+    /// any change is search-visible.
+    fn after_mutation(
+        &self,
+        g_before: u64,
+        index_paths: &[&str],
+        changes: Vec<(String, Option<MemoryRecord>)>,
+        expected_bumps: Option<u64>,
+    ) -> Result<(), String> {
+        for path in index_paths {
+            update_index_for_record(&self.store, Path::new(path)).map_err(|e| e.to_string())?;
         }
-        self.invalidate_search();
+        let expected = expected_bumps.unwrap_or_else(|| {
+            u64::from(index_paths.iter().any(|path| search_visible(path)))
+        });
+        self.apply_search_delta(g_before, expected, changes);
         Ok(())
     }
 
@@ -1029,6 +1208,7 @@ impl McpHandler {
             mmu_core::RecordLock::acquire(&self.store, &from_path).map_err(|e| e.to_string())?;
 
         let record_before = self.store.read_record(Path::new(&from_path)).ok();
+        let g_before = self.search_generation_now();
         let result = self
             .store
             .move_record(Path::new(&from_path), Path::new(&to_path));
@@ -1051,7 +1231,13 @@ impl McpHandler {
         );
 
         result.map_err(|e| e.to_string())?;
-        self.reindex_affected_namespaces(&[&from_path, &to_path])?;
+        let moved = self.store.read_record(Path::new(&to_path)).ok();
+        self.after_mutation(
+            g_before,
+            &[&from_path, &to_path],
+            vec![(from_path.clone(), None), (to_path.clone(), moved)],
+            None,
+        )?;
 
         Ok(json!({
             "from_path": from_path,
@@ -1064,12 +1250,18 @@ impl McpHandler {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
 
+        let g_before = self.search_generation_now();
         let trashed = self
             .store
             .trash_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
         let trashed_str = trashed.to_string_lossy().to_string();
-        self.reindex_affected_namespaces(&[&path, &trashed_str])?;
+        self.after_mutation(
+            g_before,
+            &[&path, &trashed_str],
+            vec![(path.clone(), None)],
+            None,
+        )?;
 
         Ok(json!({
             "path": path,
@@ -1083,10 +1275,17 @@ impl McpHandler {
         self.check_not_reserved(&path)?;
         let trashed_str = format!("trash/{path}");
 
+        let g_before = self.search_generation_now();
         self.store
             .restore_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
-        self.reindex_affected_namespaces(&[&path, &trashed_str])?;
+        let restored = self.store.read_record(Path::new(&path)).ok();
+        self.after_mutation(
+            g_before,
+            &[&path, &trashed_str],
+            vec![(path.clone(), restored)],
+            None,
+        )?;
 
         Ok(json!({
             "path": path,
@@ -1107,15 +1306,106 @@ impl McpHandler {
             );
         }
 
+        let g_before = self.search_generation_now();
         self.store
             .purge_record(Path::new(&trashed_path))
             .map_err(|e| e.to_string())?;
-        self.reindex_affected_namespaces(&[&trashed_path])?;
+        self.after_mutation(g_before, &[&trashed_path], Vec::new(), Some(1))?;
 
         Ok(json!({
             "trashed_path": trashed_path,
             "action": "purged",
         }))
+    }
+
+    fn tool_memory_task_cleanup(&self, args: &Value) -> Result<Value, String> {
+        let dry_run = args.get("dry_run").and_then(Value::as_bool).unwrap_or(false);
+        self.task_cleanup(dry_run)
+    }
+
+    /// Finds expired task records and, unless `dry_run`, moves them to trash.
+    /// Records under a top-level directory that owns its own `internal/`
+    /// (a nested store) are left to that store's process.
+    fn task_cleanup(&self, dry_run: bool) -> Result<Value, String> {
+        let (index, _, _) = self.fresh_search_state()?;
+        let now = time::OffsetDateTime::now_utc();
+        let root = self.store.root();
+        let expired: Vec<(String, String, String, &'static str)> = index
+            .paths
+            .values()
+            .filter(|meta| meta.record_type == "TASK")
+            .filter(|meta| {
+                let first = meta.path.split('/').next().unwrap_or_default();
+                !root.join(first).join("internal").is_dir()
+            })
+            .filter_map(|meta| {
+                let status = meta.status.clone().unwrap_or_default();
+                let date = meta.date.clone().unwrap_or_default();
+                let reason =
+                    mmu_core::record::task_expiry_reason(&status, &date, &meta.last_write, now)?;
+                Some((meta.path.clone(), status, date, reason))
+            })
+            .collect();
+
+        let mut trashed = 0u64;
+        if !dry_run && !expired.is_empty() {
+            let g_before = self.search_generation_now();
+            let mut index_paths = Vec::new();
+            let mut changes = Vec::new();
+            let mut first_error = None;
+            for (path, _, _, _) in &expired {
+                match self.store.trash_record(Path::new(path)) {
+                    Ok(trash_path) => {
+                        trashed += 1;
+                        index_paths.push(path.clone());
+                        index_paths.push(trash_path.to_string_lossy().to_string());
+                        changes.push((path.clone(), None));
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(format!("{path}: {error}"));
+                    }
+                }
+            }
+            let refs: Vec<&str> = index_paths.iter().map(String::as_str).collect();
+            self.after_mutation(g_before, &refs, changes, Some(trashed))?;
+            if let Some(error) = first_error {
+                return Err(format!("task cleanup trashed {trashed} record(s) then failed: {error}"));
+            }
+        }
+
+        Ok(json!({
+            "expired": expired.iter().map(|(path, status, date, reason)| json!({
+                "path": path,
+                "status": status,
+                "date": date,
+                "reason": reason,
+            })).collect::<Vec<_>>(),
+            "trashed": trashed,
+            "dry_run": dry_run,
+        }))
+    }
+
+    /// Runs the task cleanup at most once per 24h, tracked by a stamp file.
+    /// Failures are logged and never change the triggering tool's result.
+    fn run_periodic_task_cleanup(&self) {
+        let internal = self.store.root().join("internal");
+        let stamp = fs::read_to_string(internal.join(TASK_CLEANUP_STAMP)).ok();
+        if !mmu_core::record::rfc3339_stale(stamp.as_deref(), TASK_CLEANUP_INTERVAL_SECONDS) {
+            return;
+        }
+        if let Err(error) = self.task_cleanup(false) {
+            eprintln!("[master-memory-unit] task cleanup failed: {error}");
+        }
+        let written = fs::create_dir_all(&internal).and_then(|()| {
+            mmu_core::atomic_write_bytes(
+                &internal,
+                TASK_CLEANUP_STAMP,
+                mmu_core::record::now_rfc3339().as_bytes(),
+            )
+        });
+        if let Err(error) = written {
+            eprintln!("[master-memory-unit] task cleanup failed: {error}");
+        }
     }
 
     fn tool_memory_prune_empty(&self, args: &Value) -> Result<Value, String> {
@@ -1198,7 +1488,6 @@ impl McpHandler {
         let changed = entries.iter().filter(|e| e.changed).count();
         let literal = entries.iter().map(|e| e.literal_em_dash_count).sum::<usize>();
         let entities = entries.iter().map(|e| e.em_dash_entity_count).sum::<usize>();
-        let uppercase = entries.iter().map(|e| e.changed_unicode_code_points).sum::<usize>();
         let protected = entries.iter().map(|e| e.protected_token_count).sum::<usize>();
 
         if action == "dry_run" {
@@ -1215,7 +1504,6 @@ impl McpHandler {
                 "case_collision_count": 0,
                 "literal_u2014_count": literal,
                 "em_dash_entity_count": entities,
-                "uppercase_code_point_count": uppercase,
                 "protected_token_count": protected,
                 "diagnostics": [],
                 "records": entries.iter().map(NormalizationEntry::summary_json).collect::<Vec<_>>()
@@ -1298,7 +1586,7 @@ impl McpHandler {
             "manifest_sha256": manifest_sha256, "record_count": entries.len(), "changed_records": changed,
             "unchanged_records": entries.len() - changed, "failed_records": 0, "renamed_records": 0,
             "literal_u2014_count": literal, "em_dash_entity_count": entities,
-            "uppercase_code_point_count": uppercase, "protected_token_count": protected
+            "protected_token_count": protected
         }))
     }
 
@@ -1499,7 +1787,6 @@ struct NormalizationEntry {
     proposed_content: String,
     changed: bool,
     duplicate: bool,
-    changed_unicode_code_points: usize,
     literal_em_dash_count: usize,
     em_dash_entity_count: usize,
     protected_token_count: usize,
@@ -1520,7 +1807,6 @@ impl NormalizationEntry {
             "original_serialized_sha256": self.original_serialized_sha256,
             "proposed_serialized_sha256": self.proposed_serialized_sha256,
             "correction_reasons": self.correction_reasons,
-            "changed_unicode_code_points": self.changed_unicode_code_points,
             "literal_u2014_count": self.literal_em_dash_count,
             "em_dash_entity_count": self.em_dash_entity_count,
             "protected_token_count": self.protected_token_count,
@@ -1641,8 +1927,6 @@ fn collect_normalization_entries(root: &Path, namespaces: &[String]) -> Result<V
             proposed_content: content.text,
             changed,
             duplicate: false,
-            changed_unicode_code_points: summary.changed_unicode_code_points
-                + content.changed_unicode_code_points,
             literal_em_dash_count: summary.literal_em_dash_count + content.literal_em_dash_count,
             em_dash_entity_count: summary.em_dash_entity_count + content.em_dash_entity_count,
             protected_token_count: summary.protected_token_count + content.protected_token_count,
@@ -1903,6 +2187,14 @@ fn validate_dir_recursive(dir: &Path, is_top_level: bool, violations: &mut Vec<S
                         ) {
                             violations.push(error.to_string());
                         }
+                        if let Err(mmu_core::StoreError::RecordTooLarge { tokens }) =
+                            mmu_core::persistent::check_record_size(
+                                Path::new(&record.path),
+                                &record.content,
+                            )
+                        {
+                            violations.push(format!("RECORD_TOO_LARGE {} {tokens}", record.path));
+                        }
                     }
                     Err(error) => violations.push(format!(
                         "malformed record {}: {error}",
@@ -1923,6 +2215,53 @@ fn arg_str(args: &Value, key: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(String::from)
         .ok_or_else(|| format!("missing required argument '{key}'"))
+}
+
+/// Parses optional task arguments `(type, status, date)`. Returns None when
+/// none of them is present. `type` is lowercased; empty means unchanged.
+fn task_args(args: &Value) -> Result<Option<mmu_core::persistent::TaskUpdate>, String> {
+    let field = |key: &str| -> Result<Option<String>, String> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(value)) => Ok(Some(value.clone())),
+            Some(_) => Err(format!("argument '{key}' must be a string")),
+        }
+    };
+    let kind = field("type")?;
+    let status = field("status")?;
+    let date = field("date")?;
+    if kind.is_none() && status.is_none() && date.is_none() {
+        return Ok(None);
+    }
+    Ok(Some((
+        kind.map(|k| k.trim().to_ascii_lowercase()).unwrap_or_default(),
+        status,
+        date,
+    )))
+}
+
+/// Canonicalizes every path argument of `name` before any other check:
+/// ASCII case is fixed, invalid names fail with a suggested valid path.
+fn canonicalize_path_args(name: &str, args: &Value) -> Result<Value, String> {
+    let (record_keys, namespace_keys): (&[&str], &[&str]) = match name {
+        "memory_read" | "memory_write" | "memory_append" | "memory_update" | "memory_delete"
+        | "memory_restore" | "memory_history" => (&["path"], &[]),
+        "memory_move" => (&["from_path", "to_path"], &[]),
+        "memory_purge" => (&["trashed_path"], &[]),
+        "memory_list" | "memory_get_index" | "memory_validate" | "memory_reindex"
+        | "memory_stats" | "memory_prune_empty" => (&[], &["namespace"]),
+        "memory_search" | "memory_context_pack" => (&[], &["namespace_filter"]),
+        _ => (&[], &[]),
+    };
+    let mut canonical = args.clone();
+    for (keys, final_is_file) in [(record_keys, true), (namespace_keys, false)] {
+        for key in keys {
+            if let Some(raw) = args.get(*key).and_then(Value::as_str) {
+                canonical[*key] = json!(resolve_input_path(raw, final_is_file)?);
+            }
+        }
+    }
+    Ok(canonical)
 }
 
 /// Pure helper: given a tool name, its arguments, and the success payload,
@@ -2156,7 +2495,7 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(
 }
 
 fn main() -> io::Result<()> {
-    let root = env::var("MMU_ROOT").unwrap_or_else(|_| "/master/memory".to_string());
+    let root = env::var("MMU_ROOT").unwrap_or_else(|_| DEFAULT_MEMORY_ROOT.to_string());
     let mut handler = McpHandler::new(root).expect("failed to open memory store");
     let stdin = io::stdin();
     let stdout = io::stdout();
@@ -2178,6 +2517,14 @@ mod tests {
                 .as_nanos()
         ));
         let handler = McpHandler::new(&dir).unwrap();
+        // Skip the once-a-day task cleanup so tests see only their own calls.
+        std::fs::create_dir_all(dir.join("internal")).unwrap();
+        mmu_core::atomic_write_bytes(
+            &dir.join("internal"),
+            TASK_CLEANUP_STAMP,
+            mmu_core::record::now_rfc3339().as_bytes(),
+        )
+        .unwrap();
         (handler, dir)
     }
 
@@ -3370,22 +3717,159 @@ mod tests {
     }
 
     #[test]
-    fn normalizes_lowercase_content_on_write() {
+    fn mixed_case_content_round_trips_unchanged() {
         let (mut handler, dir) = temp_handler();
-        let write_call = json!({
-            "name": "memory_write",
-            "arguments": {"path": "a/RECORD", "summary": "S", "content": "lowercase not allowed", "agent": "agent:test"}
-        });
-        let result = handler.handle_request("tools/call", &write_call).unwrap();
-        assert_eq!(result["isError"], false);
-        let text = result["content"][0]["text"].as_str().unwrap();
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert_eq!(parsed["normalization"]["changed"], true);
-        let read_call = json!({"name": "memory_read", "arguments": {"path": "a/RECORD"}});
-        let read_result = handler.handle_request("tools/call", &read_call).unwrap();
-        let read_text = read_result["content"][0]["text"].as_str().unwrap();
-        let read_parsed: Value = serde_json::from_str(read_text).unwrap();
-        assert_eq!(read_parsed["content"], "LOWERCASE NOT ALLOWED");
+        let written = call_payload(
+            &mut handler,
+            "memory_write",
+            json!({"path": "a/RECORD", "summary": "Mixed Summary", "content": "Hello World - Café", "agent": "agent:test"}),
+        );
+        assert_eq!(written["normalization"]["changed"], false);
+        let read = call_payload(&mut handler, "memory_read", json!({"path": "a/RECORD"}));
+        assert_eq!(read["content"], "Hello World - Café");
+        assert_eq!(read["summary"], "Mixed Summary");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn path_case_is_fixed_and_invalid_names_get_a_suggestion() {
+        let (mut handler, dir) = temp_handler();
+        let failed = handler
+            .handle_request(
+                "tools/call",
+                &json!({"name": "memory_write", "arguments": {"path": "Project/Equilibrium/route note", "summary": "S", "content": "Flash cursor fix", "agent": "agent:test", "tags": ["Fix"]}}),
+            )
+            .unwrap();
+        assert_eq!(failed["isError"], true);
+        let text = failed["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("suggested_path=project/equilibrium/ROUTE_NOTE"),
+            "{text}"
+        );
+        let written = call_payload(
+            &mut handler,
+            "memory_write",
+            json!({"path": "Project/Equilibrium/Route_Note", "summary": "S", "content": "Flash cursor fix", "agent": "agent:test", "tags": ["Fix"]}),
+        );
+        assert_eq!(written["path"], "project/equilibrium/ROUTE_NOTE");
+        let hits = call_payload(
+            &mut handler,
+            "memory_search",
+            json!({"query": "equilibrium", "namespace_filter": "Project/Equilibrium", "include_content": true, "tag_filter": "FIX"}),
+        );
+        assert_eq!(hits["hits"][0]["path"], "project/equilibrium/ROUTE_NOTE");
+        assert_eq!(hits["hits"][0]["content"], "Flash cursor fix");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn oversized_write_and_append_are_rejected() {
+        let (mut handler, dir) = temp_handler();
+        let big = handler
+            .handle_request(
+                "tools/call",
+                &json!({"name": "memory_write", "arguments": {"path": "a/BIG", "summary": "S", "content": "x".repeat(2100), "agent": "agent:test"}}),
+            )
+            .unwrap();
+        assert_eq!(big["isError"], true);
+        assert!(big["content"][0]["text"].as_str().unwrap().starts_with("RECORD_TOO_LARGE:"));
+        assert!(!dir.join("a/BIG").exists());
+
+        call_payload(
+            &mut handler,
+            "memory_write",
+            json!({"path": "a/NEAR", "summary": "S", "content": "x".repeat(1990), "agent": "agent:test"}),
+        );
+        let append = handler
+            .handle_request(
+                "tools/call",
+                &json!({"name": "memory_append", "arguments": {"path": "a/NEAR", "expected_revision": 1, "text": "y".repeat(20), "agent": "agent:test"}}),
+            )
+            .unwrap();
+        assert_eq!(append["isError"], true);
+        assert!(append["content"][0]["text"].as_str().unwrap().starts_with("RECORD_TOO_LARGE:"));
+        let read = call_payload(&mut handler, "memory_read", json!({"path": "a/NEAR", "metadata_only": true}));
+        assert_eq!(read["revision"], 1);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn write_task_with_last_write(
+        handler: &McpHandler,
+        path: &str,
+        status: &str,
+        date: &str,
+        days_ago: i64,
+    ) {
+        let mut record = MemoryRecord::new(
+            path.to_string(),
+            "agent:test".to_string(),
+            "Task".to_string(),
+            vec![],
+            "Do it".to_string(),
+        );
+        record.record_type = "TASK".to_string();
+        record.status = Some(status.to_string());
+        record.date = Some(date.to_string());
+        record.last_write = (time::OffsetDateTime::now_utc() - time::Duration::days(days_ago))
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap();
+        handler
+            .store
+            .write_record_atomic(Path::new(path), &record)
+            .unwrap();
+    }
+
+    fn days_ago_date(days: i64) -> String {
+        let date = (time::OffsetDateTime::now_utc() - time::Duration::days(days)).date();
+        format!("{:04}-{:02}-{:02}", date.year(), u8::from(date.month()), date.day())
+    }
+
+    #[test]
+    fn task_records_require_fields_and_expire() {
+        let (mut handler, dir) = temp_handler();
+        let missing = handler
+            .handle_request(
+                "tools/call",
+                &json!({"name": "memory_write", "arguments": {"path": "todo/NO_DATE", "summary": "S", "content": "C", "agent": "agent:test", "type": "task", "status": "open"}}),
+            )
+            .unwrap();
+        assert_eq!(missing["isError"], true);
+        let created = call_payload(
+            &mut handler,
+            "memory_write",
+            json!({"path": "todo/FRESH", "summary": "S", "content": "C", "agent": "agent:test", "type": "task", "status": "Open", "date": days_ago_date(0)}),
+        );
+        assert_eq!(created["type"], "TASK");
+
+        write_task_with_last_write(&handler, "todo/CLOSED_OLD", "done", "2026-11-01", 8);
+        write_task_with_last_write(&handler, "todo/CLOSED_NEW", "done", "2026-11-01", 2);
+        write_task_with_last_write(&handler, "todo/OPEN_LATE", "open", &days_ago_date(15), 0);
+        write_task_with_last_write(&handler, "todo/OPEN_SOON", "open", &days_ago_date(10), 0);
+
+        let preview = call_payload(&mut handler, "memory_task_cleanup", json!({"dry_run": true}));
+        let expired: Vec<(String, String)> = preview["expired"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| (e["path"].as_str().unwrap().to_string(), e["reason"].as_str().unwrap().to_string()))
+            .collect();
+        assert_eq!(
+            expired,
+            vec![
+                ("todo/CLOSED_OLD".to_string(), "closed_expired".to_string()),
+                ("todo/OPEN_LATE".to_string(), "overdue_expired".to_string()),
+            ]
+        );
+        assert_eq!(preview["trashed"], 0);
+        assert!(dir.join("todo/CLOSED_OLD").exists());
+
+        let run = call_payload(&mut handler, "memory_task_cleanup", json!({}));
+        assert_eq!(run["trashed"], 2);
+        assert!(!dir.join("todo/CLOSED_OLD").exists());
+        assert!(dir.join("trash/todo/CLOSED_OLD").exists());
+        assert!(dir.join("todo/OPEN_SOON").exists());
+        let after = call_payload(&mut handler, "memory_task_cleanup", json!({"dry_run": true}));
+        assert!(after["expired"].as_array().unwrap().is_empty());
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3429,7 +3913,7 @@ mod tests {
         let after_text = after_result["content"][0]["text"].as_str().unwrap();
         let after_parsed: Value = serde_json::from_str(after_text).unwrap();
         assert_eq!(after_parsed["revision"], 2);
-        assert_eq!(after_parsed["content"], "LOWERCASE NOT ALLOWED");
+        assert_eq!(after_parsed["content"], "lowercase not allowed");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3481,9 +3965,10 @@ mod tests {
         assert_eq!(persisted["index_generation"], generation);
         assert_eq!(search_tree_walk_count(&dir), 1);
         call_payload(&mut restarted, "memory_write", json!({"path":"project/SECOND","summary":"SECOND NEEDLE","content":"SECOND CONTENT","agent":"agent:test"}));
-        let rebuilt = call_payload(&mut restarted, "memory_search", json!({"query":"SECOND NEEDLE"}));
-        assert_eq!(rebuilt["index_source"], "rebuilt");
-        assert_eq!(search_tree_walk_count(&dir), 2);
+        let incremental = call_payload(&mut restarted, "memory_search", json!({"query":"SECOND NEEDLE"}));
+        assert_eq!(incremental["index_source"], "memory");
+        assert_eq!(incremental["hits"][0]["path"], "project/SECOND");
+        assert_eq!(search_tree_walk_count(&dir), 1);
         unregister_search_tree_walk_root(&dir);
         std::fs::remove_dir_all(&dir).ok();
     }

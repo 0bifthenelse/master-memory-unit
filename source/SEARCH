@@ -38,7 +38,10 @@ use std::io;
 use std::path::Path;
 
 pub const SEARCH_INDEX_FILE_NAME: &str = "SEARCH_INDEX";
-const SNIPPET_RADIUS: usize = 40;
+const SNIPPET_RADIUS: usize = 160;
+const PATH_BOOST: u32 = 5;
+const SUMMARY_BOOST: u32 = 3;
+const TAG_BOOST: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Posting {
@@ -57,12 +60,17 @@ pub struct PathMeta {
     pub content_bytes: u64,
     pub token_estimate: u64,
     pub content_sha256: String,
+    pub record_type: String,
+    pub status: Option<String>,
+    pub date: Option<String>,
     pub content: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchIndex {
     pub tokens: BTreeMap<String, Vec<Posting>>,
+    /// token -> path -> weight from path components, summary and tags.
+    pub boosts: BTreeMap<String, BTreeMap<String, u32>>,
     pub paths: BTreeMap<String, PathMeta>,
 }
 
@@ -74,6 +82,9 @@ pub struct SearchHit {
     pub tags: Vec<String>,
     pub revision: u32,
     pub snippet: String,
+    pub record_type: String,
+    pub status: Option<String>,
+    pub date: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -165,6 +176,26 @@ impl SearchIndex {
                 }),
             }
         }
+        let mut weighted: Vec<(String, u32)> = tokenize(rel_path)
+            .into_iter()
+            .map(|token| (token, PATH_BOOST))
+            .collect();
+        weighted.extend(
+            tokenize(&record.summary)
+                .into_iter()
+                .map(|token| (token, SUMMARY_BOOST)),
+        );
+        for tag in &record.tags {
+            weighted.extend(tokenize(tag).into_iter().map(|token| (token, TAG_BOOST)));
+        }
+        for (token, weight) in weighted {
+            *self
+                .boosts
+                .entry(token)
+                .or_default()
+                .entry(rel_path.to_string())
+                .or_insert(0) += weight;
+        }
         self.paths.insert(
             rel_path.to_string(),
             PathMeta {
@@ -177,9 +208,33 @@ impl SearchIndex {
                 content_bytes: record.content_bytes,
                 token_estimate: record.token_estimate,
                 content_sha256: record.content_sha256.clone(),
+                record_type: record.record_type.clone(),
+                status: record.status.clone(),
+                date: record.date.clone(),
                 content: record.content.clone(),
             },
         );
+    }
+
+    /// Removes every trace of `path` from the index.
+    pub fn remove_path(&mut self, path: &str) {
+        if self.paths.remove(path).is_none() {
+            return;
+        }
+        self.tokens.retain(|_, postings| {
+            postings.retain(|posting| posting.path != path);
+            !postings.is_empty()
+        });
+        self.boosts.retain(|_, weights| {
+            weights.remove(path);
+            !weights.is_empty()
+        });
+    }
+
+    /// Replaces the indexed state of one record.
+    pub fn upsert_record(&mut self, rel: &str, record: &MemoryRecord) {
+        self.remove_path(rel);
+        self.index_record(rel, record);
     }
 
     /// Rebuilds the entire index from canonical records under `store`,
@@ -220,7 +275,7 @@ impl SearchIndex {
         out.push_str("PATHS_BEGIN\n");
         for meta in self.paths.values() {
             out.push_str(&format!(
-                "{path}\t{namespace}\t{revision:08}\t{bytes}\t{tokens}\t{last_write}\t{hash}\t{tags}\t{summary}\n",
+                "{path}\t{namespace}\t{revision:08}\t{bytes}\t{tokens}\t{last_write}\t{hash}\t{kind}\t{status}\t{date}\t{tags}\t{summary}\n",
                 path = meta.path,
                 namespace = meta.namespace,
                 revision = meta.revision,
@@ -228,6 +283,9 @@ impl SearchIndex {
                 tokens = meta.token_estimate,
                 last_write = meta.last_write,
                 hash = meta.content_sha256,
+                kind = meta.record_type,
+                status = meta.status.as_deref().unwrap_or_default(),
+                date = meta.date.as_deref().unwrap_or_default(),
                 tags = meta.tags.join(","),
                 summary = meta.summary,
             ));
@@ -257,10 +315,11 @@ impl SearchIndex {
             if line.is_empty() {
                 continue;
             }
-            let fields: Vec<&str> = line.splitn(9, '\t').collect();
-            if fields.len() != 9 {
+            let fields: Vec<&str> = line.splitn(12, '\t').collect();
+            if fields.len() != 12 {
                 return None;
             }
+            let optional = |raw: &str| (!raw.is_empty()).then(|| raw.to_string());
             let meta = PathMeta {
                 path: fields[0].to_string(),
                 namespace: fields[1].to_string(),
@@ -269,12 +328,15 @@ impl SearchIndex {
                 token_estimate: fields[4].parse().ok()?,
                 last_write: fields[5].to_string(),
                 content_sha256: fields[6].to_string(),
-                tags: if fields[7].is_empty() {
+                record_type: fields[7].to_string(),
+                status: optional(fields[8]),
+                date: optional(fields[9]),
+                tags: if fields[10].is_empty() {
                     Vec::new()
                 } else {
-                    fields[7].split(',').map(|s| s.to_string()).collect()
+                    fields[10].split(',').map(|s| s.to_string()).collect()
                 },
-                summary: fields[8].to_string(),
+                summary: fields[11].to_string(),
                 content: String::new(),
             };
             metas.insert(meta.path.clone(), meta);
@@ -301,7 +363,7 @@ impl SearchIndex {
                 last_read: None,
                 last_write: meta.last_write.clone(),
                 revision: meta.revision,
-                record_type: "MEMORY".to_string(),
+                record_type: meta.record_type.clone(),
                 path: meta.path.clone(),
                 created: meta.last_write.clone(),
                 created_by: String::new(),
@@ -312,6 +374,8 @@ impl SearchIndex {
                 content_sha256: meta.content_sha256.clone(),
                 content_bytes: meta.content_bytes,
                 token_estimate: meta.token_estimate,
+                status: meta.status.clone(),
+                date: meta.date.clone(),
                 content: meta.content,
             };
             index.index_record(&meta.path, &record);
@@ -372,35 +436,65 @@ impl SearchIndex {
         &self,
         query: &str,
         tag_filter: Option<&str>,
+        namespace_filter: Option<&str>,
         max_results: usize,
         cursor: usize,
     ) -> SearchResults {
-        let query_tokens = tokenize(query);
-        let mut scores: BTreeMap<&str, (u32, usize)> = BTreeMap::new();
+        let mut query_tokens = tokenize(query);
+        query_tokens.sort();
+        query_tokens.dedup();
+        // path -> (distinct matched tokens, score, matched tokens)
+        let mut scores: BTreeMap<&str, (usize, u32, Vec<&str>)> = BTreeMap::new();
 
         for token in &query_tokens {
+            let mut matched: BTreeMap<&str, u32> = BTreeMap::new();
             if let Some(postings) = self.tokens.get(token) {
                 for posting in postings {
-                    let entry = scores.entry(posting.path.as_str()).or_insert((0, 0));
-                    entry.0 += posting.positions.len() as u32;
-                    entry.1 = posting.positions.first().copied().unwrap_or(0) as usize;
+                    *matched.entry(posting.path.as_str()).or_insert(0) +=
+                        posting.positions.len() as u32;
                 }
+            }
+            if let Some(weights) = self.boosts.get(token) {
+                for (path, weight) in weights {
+                    *matched.entry(path.as_str()).or_insert(0) += weight;
+                }
+            }
+            for (path, score) in matched {
+                let entry = scores.entry(path).or_insert((0, 0, Vec::new()));
+                entry.0 += 1;
+                entry.1 += score;
+                entry.2.push(token.as_str());
             }
         }
 
-        let mut ranked: Vec<(&str, u32, usize)> = scores
+        let tag_filter = tag_filter.map(str::to_lowercase);
+        let namespace_filter = namespace_filter.filter(|ns| !ns.is_empty());
+        let mut ranked: Vec<(&str, usize, u32, Vec<&str>)> = scores
             .into_iter()
             .filter(|(path, _)| {
-                tag_filter.is_none_or(|tag| {
-                    self.paths
-                        .get(*path)
-                        .is_some_and(|m| m.tags.iter().any(|t| t == tag))
-                })
+                let Some(meta) = self.paths.get(*path) else {
+                    return false;
+                };
+                let tag_ok = tag_filter
+                    .as_deref()
+                    .is_none_or(|tag| meta.tags.iter().any(|t| t.to_lowercase() == tag));
+                let ns_ok = namespace_filter.is_none_or(|ns| {
+                    meta.namespace == ns
+                        || meta
+                            .namespace
+                            .strip_prefix(ns)
+                            .is_some_and(|rest| rest.starts_with('/'))
+                });
+                tag_ok && ns_ok
             })
-            .map(|(path, (score, pos))| (path, score, pos))
+            .map(|(path, (distinct, score, tokens))| (path, distinct, score, tokens))
             .collect();
 
-        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        ranked.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.cmp(&a.2))
+                .then_with(|| a.0.cmp(b.0))
+        });
 
         let total = ranked.len();
         let page: Vec<_> = ranked.into_iter().skip(cursor).take(max_results).collect();
@@ -412,15 +506,24 @@ impl SearchIndex {
 
         let hits = page
             .into_iter()
-            .filter_map(|(path, score, pos)| {
+            .filter_map(|(path, _, score, tokens)| {
                 let meta = self.paths.get(path)?;
+                let lowered = meta.content.to_ascii_lowercase();
+                let offset = tokens
+                    .iter()
+                    .filter_map(|token| lowered.find(token))
+                    .min()
+                    .unwrap_or(0);
                 Some(SearchHit {
                     path: path.to_string(),
                     score,
                     summary: meta.summary.clone(),
                     tags: meta.tags.clone(),
                     revision: meta.revision,
-                    snippet: Self::make_snippet(&meta.content, Some(pos)),
+                    snippet: Self::make_snippet(&meta.content, Some(offset)),
+                    record_type: meta.record_type.clone(),
+                    status: meta.status.clone(),
+                    date: meta.date.clone(),
                 })
             })
             .collect();
@@ -453,6 +556,9 @@ impl SearchIndex {
                     tags: meta.tags.clone(),
                     revision: meta.revision,
                     snippet: Self::make_snippet(&meta.content, char_pos),
+                    record_type: meta.record_type.clone(),
+                    status: meta.status.clone(),
+                    date: meta.date.clone(),
                 });
                 if hits.len() >= max_results {
                     break;
@@ -608,7 +714,7 @@ mod tests {
         );
 
         let index = SearchIndex::build_from_store(&store, &["internal", "trash"]).unwrap();
-        let results = index.search_ranked("reentrancy", None, 10, 0);
+        let results = index.search_ranked("reentrancy", None, None, 10, 0);
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].path, "blockchain/security/audit/REENTRANCY");
         assert!(results.hits[0].score >= 2);
@@ -622,7 +728,7 @@ mod tests {
         seed(&store, "a/TWO", &["beta"], "SHARED TOKEN APPEARS HERE TOO");
 
         let index = SearchIndex::build_from_store(&store, &[]).unwrap();
-        let results = index.search_ranked("shared", Some("alpha"), 10, 0);
+        let results = index.search_ranked("shared", Some("Alpha"), None, 10, 0);
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].path, "a/ONE");
         std::fs::remove_dir_all(&dir).ok();
@@ -674,15 +780,15 @@ mod tests {
             seed(&store, &format!("a/RECORD_{i}"), &[], "COMMON TOKEN NEEDLE");
         }
         let index = SearchIndex::build_from_store(&store, &[]).unwrap();
-        let page1 = index.search_ranked("needle", None, 2, 0);
+        let page1 = index.search_ranked("needle", None, None, 2, 0);
         assert_eq!(page1.hits.len(), 2);
         assert!(page1.next_cursor.is_some());
 
-        let page2 = index.search_ranked("needle", None, 2, page1.next_cursor.unwrap());
+        let page2 = index.search_ranked("needle", None, None, 2, page1.next_cursor.unwrap());
         assert_eq!(page2.hits.len(), 2);
         assert!(page2.next_cursor.is_some());
 
-        let page3 = index.search_ranked("needle", None, 2, page2.next_cursor.unwrap());
+        let page3 = index.search_ranked("needle", None, None, 2, page2.next_cursor.unwrap());
         assert_eq!(page3.hits.len(), 1);
         assert!(page3.next_cursor.is_none());
         std::fs::remove_dir_all(&dir).ok();
@@ -699,7 +805,7 @@ mod tests {
         index.save(&internal_dir).unwrap();
         let loaded = SearchIndex::load(&internal_dir).unwrap();
 
-        let results = loaded.search_ranked("searchable", None, 10, 0);
+        let results = loaded.search_ranked("searchable", None, None, 10, 0);
         assert_eq!(results.hits.len(), 1);
         assert_eq!(results.hits[0].path, "a/RECORD");
         std::fs::remove_dir_all(&dir).ok();
@@ -724,5 +830,35 @@ mod tests {
         assert!(SearchSnapshot::parse("TYPE=SEARCH_INDEX\n").is_none());
         assert!(SearchSnapshot::parse("TYPE=SEARCH_INDEX\nGENERATION=nope\n").is_none());
         assert!(SearchSnapshot::parse("TYPE=OLD_INDEX\nGENERATION=7\n").is_none());
+        let old_nine_field = "TYPE=SEARCH_INDEX\nGENERATION=3\nPATHS_BEGIN\na/R\ta\t00000001\t1\t1\tT\tH\t\tS\nPATHS_END\nCONTENT_BEGIN\nCONTENT_END\n";
+        assert!(SearchSnapshot::parse(old_nine_field).is_none());
+    }
+
+    #[test]
+    fn path_names_match_and_namespace_filter_scopes() {
+        let (store, dir) = temp_store();
+        seed(&store, "project/equilibrium/ROUTE_NOTE", &[], "Flash cursor fix");
+        seed(&store, "project/other/NOTE", &[], "equilibrium mentioned once");
+        let mut index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let results = index.search_ranked("equilibrium", None, None, 10, 0);
+        assert_eq!(results.hits[0].path, "project/equilibrium/ROUTE_NOTE");
+        assert_eq!(results.hits.len(), 2);
+        let scoped = index.search_ranked("equilibrium", None, Some("project/equilibrium"), 10, 0);
+        assert_eq!(scoped.hits.len(), 1);
+        let none = index.search_ranked("equilibrium", None, Some("project/equi"), 10, 0);
+        assert!(none.hits.is_empty());
+
+        let long = format!("{} needle tail", "x ".repeat(300));
+        seed(&store, "a/LONG", &[], &long);
+        let record = store.read_record(Path::new("a/LONG")).unwrap();
+        index.upsert_record("a/LONG", &record);
+        let hit = &index.search_ranked("needle", None, None, 1, 0).hits[0];
+        assert!(hit.snippet.contains("needle"), "{}", hit.snippet);
+
+        index.remove_path("a/LONG");
+        assert!(index.search_ranked("needle", None, None, 10, 0).hits.is_empty());
+        assert!(!index.tokens.contains_key("needle"));
+        assert!(index.boosts.values().all(|w| !w.contains_key("a/LONG")));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

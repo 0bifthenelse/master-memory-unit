@@ -1816,7 +1816,7 @@ fn schedule_headless_activity(root: &str, shutdown: Arc<AtomicBool>) -> Option<J
 // ══════════════════════════════════════════════════════════════════════════
 
 fn main() {
-    let root = std::env::var("MMU_ROOT").unwrap_or_else(|_| "/master/memory".to_string());
+    let root = std::env::var("MMU_ROOT").unwrap_or_else(|_| mmu_core::DEFAULT_MEMORY_ROOT.to_string());
 
     // Initialize global store
     let store_obj = MemoryStore::open(Path::new(&root)).expect("could not open memory store");

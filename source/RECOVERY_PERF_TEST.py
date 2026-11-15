@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 
-BINARY = sys.argv[1] if len(sys.argv) > 1 else "/master/memory/unit/bin/MASTER_MEMORY_UNIT"
+BINARY = sys.argv[1] if len(sys.argv) > 1 else "/master/storage/alpha/repository/master/memory/bin/MASTER_MEMORY_UNIT"
 ITERATIONS = int(sys.argv[2]) if len(sys.argv) > 2 else 30
 WARMUPS = 5
 MIN_RATIO = 5.0
@@ -71,7 +71,7 @@ def seed(root, env):
         proc.stdin.write(tool_call(next_id, "memory_initialize", {}))
         next_id += 1
         for path, summary, words in RECORDS:
-            content = ("UPPERCASE RECORD CONTENT FOR %s. " % path.upper()) + " ".join([words] * 40)
+            content = ("UPPERCASE RECORD CONTENT FOR %s. " % path.upper()) + " ".join([words] * 15)
             proc.stdin.write(tool_call(next_id, "memory_write", {
                 "path": path, "summary": summary.upper(), "content": content, "agent": "agent:perf",
                 "tags": ["PERF"],

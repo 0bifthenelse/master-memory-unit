@@ -64,10 +64,9 @@ pub fn compute_dependency_fingerprint(index: &SearchIndex) -> String {
 }
 
 /// Builds a minimal, ranked, deduplicated context pack for `query`. Chunks
-/// are verbatim excerpts taken directly from stored record content and
-/// summaries; nothing is synthesized. Selection is greedy under
-/// `max_tokens`, skipping records whose content hash has already been
-/// included (exact-duplicate dedup).
+/// carry full stored record content; nothing is synthesized. Selection is
+/// greedy under `max_tokens`: a chunk that does not fit is skipped, but the
+/// first chunk is always included. Exact-duplicate content is skipped.
 pub fn build_context_pack(
     index: &SearchIndex,
     query: &str,
@@ -77,7 +76,7 @@ pub fn build_context_pack(
     max_results: usize,
 ) -> ContextPack {
     let normalized_query = normalize_query(query);
-    let results = index.search_ranked(query, tag_filter, max_results.max(1), 0);
+    let results = index.search_ranked(query, tag_filter, namespace_filter, max_results.max(1), 0);
 
     let mut chunks = Vec::new();
     let mut seen_hashes: BTreeSet<String> = BTreeSet::new();
@@ -87,23 +86,14 @@ pub fn build_context_pack(
         let Some(meta) = index.exact_path(&hit.path) else {
             continue;
         };
-        if let Some(ns) = namespace_filter {
-            if meta.namespace != ns && !meta.namespace.starts_with(&format!("{ns}/")) {
-                continue;
-            }
-        }
         if !meta.content_sha256.is_empty() && seen_hashes.contains(&meta.content_sha256) {
             continue;
         }
 
-        let excerpt = if hit.snippet.is_empty() {
-            meta.content.clone()
-        } else {
-            hit.snippet.clone()
-        };
+        let excerpt = meta.content.clone();
         let chunk_tokens = (excerpt.len() as u64).div_ceil(4);
         if budget_used + chunk_tokens > max_tokens && !chunks.is_empty() {
-            break;
+            continue;
         }
 
         budget_used += chunk_tokens;

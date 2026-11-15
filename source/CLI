@@ -18,7 +18,7 @@ use std::env;
 use std::io::{self, BufRead, Write};
 use std::time::{Duration, Instant};
 
-const DEFAULT_MEMORY_ROOT: &str = "/master/memory";
+use mmu_core::DEFAULT_MEMORY_ROOT;
 
 // ── Reference Palette ─────────────────────────────────────────────────────
 // Derived from the 1568×980 reference composition.
@@ -1322,7 +1322,7 @@ fn render_core_at(
         put_cell(buf, clip, mid, start_y + 3, "│", cyan_style);
 
         // Root label below output
-        let root_label = "/master/memory";
+        let root_label = DEFAULT_MEMORY_ROOT;
         let lx = mid.saturating_sub(root_label.len() as u16 / 2);
         for (ci, ch) in root_label.chars().enumerate() {
             put_cell(
@@ -1381,7 +1381,7 @@ fn render_core_at(
         put_cell(buf, clip, cx, start_y + 3, "│", cyan_style);
 
         // Root label
-        let root_label = "/master/memory";
+        let root_label = DEFAULT_MEMORY_ROOT;
         let lx = cx.saturating_sub(root_label.len() as u16 / 2);
         for (ci, ch) in root_label.chars().enumerate() {
             put_cell(
@@ -1446,11 +1446,11 @@ fn build_inspector_lines(facts: &InspectorFacts, tc: bool) -> Vec<Line<'static>>
 
     let mut lines: Vec<Line<'static>> = Vec::new();
 
-    // Absolute path: /master/memory plus relative path
+    // Absolute path: memory root plus relative path
     let abs_path = if facts.path.is_empty() || facts.path == "(none)" {
         facts.path.clone()
     } else {
-        format!("/master/memory/{}", facts.path)
+        format!("{DEFAULT_MEMORY_ROOT}/{}", facts.path)
     };
 
     let mut add_field = |label: &'static str, value: String, value_color: Color| {
@@ -2123,7 +2123,7 @@ mod tests {
         let text = render_text(&mut app, 80, 24, &InputMode::Normal, true);
         // At 80x24, compact layout shows compact center core + groups
         assert!(
-            text.contains("/master/memory") || text.contains("dirs"),
+            text.contains(DEFAULT_MEMORY_ROOT) || text.contains("dirs"),
             "narrow layout should show compact root or stats"
         );
         // No panic
@@ -2197,7 +2197,7 @@ mod tests {
         let text = render_text(&mut app, 156, 49, &InputMode::Normal, true);
         // Lowercase root label
         assert!(
-            text.contains("/master/memory"),
+            text.contains(DEFAULT_MEMORY_ROOT),
             "should show lowercase root label"
         );
         // Frame title (MEMORY MAP instead of letter-spaced)
@@ -2225,7 +2225,7 @@ mod tests {
             "156x49 should show MEMORY MAP"
         );
         assert!(
-            text120.contains("/master/memory"),
+            text120.contains(DEFAULT_MEMORY_ROOT),
             "156x49 should show root label"
         );
 
@@ -2694,8 +2694,8 @@ mod tests {
         assert!(
             line_texts
                 .iter()
-                .any(|l| l.contains("path") && l.contains("/master/memory")),
-            "path should appear with /master/memory prefix"
+                .any(|l| l.contains("path") && l.contains(DEFAULT_MEMORY_ROOT)),
+            "path should appear with the memory root prefix"
         );
         // type should be on its own line
         assert!(

@@ -194,7 +194,7 @@ fn build_search_index(store: &MemoryStore) -> SearchIndex {
 
 fn search_response(store: &MemoryStore, query: &str) -> PromptResponse {
     let index = build_search_index(store);
-    let results = index.search_ranked(query, None, MAX_HITS, 0);
+    let results = index.search_ranked(query, None, None, MAX_HITS, 0);
     if results.hits.is_empty() {
         return PromptResponse::NoMatch {
             query: query.to_string(),
@@ -268,7 +268,7 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
         },
         PromptCommand::CacheStats => {
             let addr = std::env::var("MMU_SHORT_REDIS_ADDR").unwrap_or_else(|_| {
-                "redis+unix:///master/memory/internal/redis/REDIS.SOCK".to_string()
+                "redis+unix:///run/mmu-stm/REDIS.SOCK".to_string()
             });
             match ShortMemoryClient::open(&addr) {
                 Ok(mut redis) => match redis.memory_stats() {

@@ -1,8 +1,8 @@
 use mmu_core::{
     build_context_pack, compute_cache_key, normalize_record_input, normalize_tags, pack_key,
-    short_key, update_index_and_ancestors, ActivityEventType, ActivityPublisher, ActivityScope,
-    ContextPack, MemoryRecord, MemoryStore, OpIdGen, PathPolicy, SearchIndex, SearchSnapshot,
-    ShortEntry, ShortEntryType, ShortMemoryClient,
+    resolve_input_path, short_key, update_index_for_record, ActivityEventType, ActivityPublisher,
+    ActivityScope, ContextPack, MemoryRecord, MemoryStore, OpIdGen, PathPolicy, SearchIndex,
+    SearchSnapshot, ShortEntry, ShortEntryType, ShortMemoryClient, DEFAULT_MEMORY_ROOT,
 };
 use serde_json::{json, Value};
 use std::env;
@@ -46,7 +46,7 @@ fn search_tree_walk_count(root: &Path) -> usize {
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-short-memory-unit";
 const SERVER_VERSION: &str = "0.1.0";
-const DEFAULT_REDIS_ADDR: &str = "redis+unix:///master/memory/internal/redis/REDIS.SOCK";
+const DEFAULT_REDIS_ADDR: &str = "redis+unix:///run/mmu-stm/REDIS.SOCK";
 
 fn resolve_dedicated_redis_addr_value(addr: &str) -> Result<String, String> {
     if addr != DEFAULT_REDIS_ADDR {
@@ -145,13 +145,12 @@ pub fn ensure_dedicated_redis() -> Result<(), String> {
     let addr = resolve_dedicated_redis_addr()?;
     ensure_dedicated_redis_at(
         &addr,
-        "/master/memory/internal/redis/REDIS.SOCK",
-        Path::new("/master/memory/internal/redis"),
-        Path::new("/master/memory/unit/config/REDIS_CONF"),
+        "/run/mmu-stm/REDIS.SOCK",
+        Path::new("/run/mmu-stm"),
+        Path::new("/master/storage/alpha/repository/master/memory/config/REDIS_CONF"),
         "/usr/bin/redis-server",
     )
 }
-const DEFAULT_MEMORY_ROOT: &str = "/master/memory";
 
 #[derive(Default)]
 struct SearchState {
@@ -732,7 +731,7 @@ impl ShortMcpHandler {
     fn tool_short_promote(&mut self, args: &Value) -> Result<Value, String> {
         let namespace = arg_str(args, "namespace")?;
         let key = arg_str(args, "key")?;
-        let persistent_path = arg_str(args, "persistent_path")?;
+        let persistent_path = resolve_input_path(&arg_str(args, "persistent_path")?, true)?;
         let summary = arg_str(args, "summary")?;
         let tags = args
             .get("tags")
@@ -772,10 +771,8 @@ impl ShortMcpHandler {
             .write_record_atomic(Path::new(&persistent_path), &record)
             .map_err(|e| e.to_string())?;
 
-        let dir = Path::new(&persistent_path)
-            .parent()
-            .unwrap_or(Path::new(""));
-        update_index_and_ancestors(&self.store, dir).map_err(|e| e.to_string())?;
+        update_index_for_record(&self.store, Path::new(&persistent_path))
+            .map_err(|e| e.to_string())?;
 
         Ok(json!({
             "redis_key": redis_key,
@@ -784,7 +781,6 @@ impl ShortMcpHandler {
             "content_sha256": record.content_sha256,
             "normalization": {
                 "changed": normalized.changed,
-                "uppercase_code_point_count": normalized.uppercase_code_point_count,
                 "literal_u2014_count": normalized.literal_u2014_count,
                 "em_dash_entity_count": normalized.em_dash_entity_count,
                 "protected_token_count": normalized.protected_token_count,
@@ -1680,11 +1676,11 @@ mod tests {
 
     #[test]
     fn dedicated_resolver_rejects_tcp_and_alternate_unix_sockets_exactly() {
-        let expected = "DEDICATED_REDIS_REQUIRED: expected redis+unix:///master/memory/internal/redis/REDIS.SOCK";
+        let expected = "DEDICATED_REDIS_REQUIRED: expected redis+unix:///run/mmu-stm/REDIS.SOCK";
         for address in [
             "redis://127.0.0.1:6379",
             "redis+unix:///tmp/other.sock",
-            "redis+unix:///master/memory/internal/redis/OTHER.SOCK",
+            "redis+unix:///run/mmu-stm/OTHER.SOCK",
         ] {
             assert_eq!(
                 super::resolve_dedicated_redis_addr_value(address),
@@ -1695,7 +1691,7 @@ mod tests {
 
     #[test]
     fn dedicated_resolver_accepts_only_canonical_endpoint() {
-        let address = "redis+unix:///master/memory/internal/redis/REDIS.SOCK";
+        let address = "redis+unix:///run/mmu-stm/REDIS.SOCK";
         assert_eq!(
             super::resolve_dedicated_redis_addr_value(address),
             Ok(address.to_string())

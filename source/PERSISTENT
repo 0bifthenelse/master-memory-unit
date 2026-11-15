@@ -1,7 +1,10 @@
 use crate::journal::{append_journal_entry, JournalEntry};
 use crate::locks::RecordLock;
 use crate::paths::{canonicalize_memory_path, confine_to_root, validate_relative_path, PathError};
-use crate::record::{normalize_tags, MemoryRecord, RecordError};
+use crate::record::{
+    estimate_tokens, normalize_tags, validate_task_fields, MemoryRecord, RecordError,
+    MAX_RECORD_TOKENS,
+};
 use crate::validation::{validate_record_fields, ValidationError};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -146,6 +149,75 @@ pub enum StoreError {
     },
     #[error("snapshot canonical path mismatch at {path}: record declares {declared}")]
     SnapshotPathMismatch { path: String, declared: String },
+    #[error(
+        "RECORD_TOO_LARGE: content is {tokens} tokens, max 500. Rewrite the whole record as a summary of at most 500 tokens and save it with memory_update."
+    )]
+    RecordTooLarge { tokens: u64 },
+    #[error("{0}")]
+    InvalidTask(String),
+}
+
+/// Minimum age of LAST_READ before a read rewrites the read receipt.
+const READ_TOUCH_INTERVAL_SECONDS: i64 = 3600;
+
+/// Task conversion/update request: (type, status, date). An empty type keeps
+/// the record's current type.
+pub type TaskUpdate = (String, Option<String>, Option<String>);
+
+fn is_trash_path(rel: &Path) -> bool {
+    rel.components()
+        .any(|component| component.as_os_str() == TRASH_NAMESPACE)
+}
+
+/// Rejects non-trash content above the per-record token cap.
+pub fn check_record_size(rel: &Path, content: &str) -> Result<(), StoreError> {
+    let tokens = estimate_tokens(content);
+    if !is_trash_path(rel) && tokens > MAX_RECORD_TOKENS {
+        return Err(StoreError::RecordTooLarge { tokens });
+    }
+    Ok(())
+}
+
+fn apply_task_update(record: &mut MemoryRecord, task: TaskUpdate) -> Result<(), StoreError> {
+    let (kind, status, date) = task;
+    let kind = kind.trim().to_ascii_uppercase();
+    let explicit = !kind.is_empty();
+    let target = if explicit { kind } else { record.record_type.clone() };
+    match target.as_str() {
+        "TASK" => {
+            let status = status.or_else(|| record.status.clone());
+            let date = date.or_else(|| record.date.clone());
+            let (Some(status), Some(date)) = (status, date) else {
+                return Err(StoreError::InvalidTask(
+                    "INVALID_TASK: status must be open|done|cancelled and date YYYY-MM-DD"
+                        .to_string(),
+                ));
+            };
+            let (status, date) =
+                validate_task_fields(&status, &date).map_err(StoreError::InvalidTask)?;
+            record.record_type = "TASK".to_string();
+            record.status = Some(status);
+            record.date = Some(date);
+        }
+        "MEMORY" => {
+            if status.is_some() || date.is_some() {
+                return Err(StoreError::InvalidTask(if explicit {
+                    "INVALID_TASK: status/date only apply to type task".to_string()
+                } else {
+                    "NOT_A_TASK: status/date need type task".to_string()
+                }));
+            }
+            record.record_type = "MEMORY".to_string();
+            record.status = None;
+            record.date = None;
+        }
+        other => {
+            return Err(StoreError::InvalidTask(format!(
+                "INVALID_TASK: unknown type '{other}', expected memory|task"
+            )))
+        }
+    }
+    Ok(())
 }
 
 pub const TRASH_NAMESPACE: &str = "trash";
@@ -182,6 +254,9 @@ struct SearchProjection {
     content_bytes: u64,
     token_estimate: u64,
     content_sha256: String,
+    record_type: String,
+    status: Option<String>,
+    date: Option<String>,
     content: String,
 }
 
@@ -196,6 +271,9 @@ impl From<&MemoryRecord> for SearchProjection {
             content_bytes: record.content_bytes,
             token_estimate: record.token_estimate,
             content_sha256: record.content_sha256.clone(),
+            record_type: record.record_type.clone(),
+            status: record.status.clone(),
+            date: record.date.clone(),
             content: record.content.clone(),
         }
     }
@@ -433,6 +511,13 @@ impl MemoryStore {
         Ok(confine_to_root(&self.root, &candidate)?)
     }
 
+    /// Validates and confines a record path for reading without creating
+    /// directories or changing permissions.
+    fn record_path_for_read(&self, rel: &Path) -> Result<PathBuf, StoreError> {
+        validate_relative_path(rel, true)?;
+        Ok(confine_to_root(&self.root, &self.root.join(rel))?)
+    }
+
     fn confined_legacy_record_path(&self, rel: &Path) -> Result<PathBuf, StoreError> {
         canonicalize_memory_path(rel, true)?;
         let candidate = self.root.join(rel);
@@ -456,7 +541,7 @@ impl MemoryStore {
     }
 
     pub fn read_record(&self, rel: &Path) -> Result<MemoryRecord, StoreError> {
-        let full = self.confined_record_path(rel)?;
+        let full = self.record_path_for_read(rel)?;
         if !full.is_file() {
             return Err(StoreError::NotFound(rel.display().to_string()));
         }
@@ -484,7 +569,7 @@ impl MemoryStore {
     ) -> Result<MemoryRecord, StoreError> {
         let relative = rel.to_string_lossy().to_string();
         let _guard = RecordLock::acquire(self, &relative)?;
-        let full = self.confined_record_path(rel)?;
+        let full = self.record_path_for_read(rel)?;
         if !full.is_file() {
             return Err(StoreError::NotFound(relative));
         }
@@ -506,6 +591,18 @@ impl MemoryStore {
             });
         }
         validate_record_fields(&record.path, &record.summary, &record.content).map_err(Box::new)?;
+        let recently_read = record
+            .last_read
+            .as_deref()
+            .and_then(|raw| {
+                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+            })
+            .is_some_and(|at| {
+                (time::OffsetDateTime::now_utc() - at).whole_seconds() < READ_TOUCH_INTERVAL_SECONDS
+            });
+        if recently_read {
+            return Ok(record);
+        }
         let metadata = FileMetadata::from_metadata(&fs::symlink_metadata(&full)?);
         record.touch_read(agent);
 
@@ -538,6 +635,7 @@ impl MemoryStore {
             });
         }
         validate_record_fields(&record.path, &record.summary, &record.content).map_err(Box::new)?;
+        check_record_size(rel, &record.content)?;
         let full = self.confined_record_path(rel)?;
         let previous_projection = fs::read_to_string(&full)
             .ok()
@@ -675,6 +773,7 @@ impl MemoryStore {
             new_content,
             agent,
             None,
+            None,
         )
     }
 
@@ -685,6 +784,7 @@ impl MemoryStore {
         new_content: String,
         agent: &str,
         replacement_tags: Option<String>,
+        task: Option<TaskUpdate>,
     ) -> Result<MemoryRecord, StoreError> {
         let rel_str = rel.to_string_lossy().to_string();
         let _guard = RecordLock::acquire(self, &rel_str)?;
@@ -714,6 +814,9 @@ impl MemoryStore {
         }
         if let Some(raw_tags) = replacement_tags {
             record.tags = normalize_tags(&raw_tags);
+        }
+        if let Some(task) = task {
+            apply_task_update(&mut record, task)?;
         }
         record.apply_write(new_content, agent);
         self.write_record_atomic(rel, &record)?;
@@ -1062,6 +1165,7 @@ mod tests {
                 "V2".to_string(),
                 "agent:pi",
                 Some("TODO_ITEM".to_string()),
+                None,
             )
             .unwrap();
         assert_eq!(updated.tags, vec!["todo_item".to_string()]);
@@ -1088,6 +1192,7 @@ mod tests {
                 1,
                 "V2".to_string(),
                 "agent:pi",
+                None,
                 None,
             )
             .unwrap();
@@ -1277,25 +1382,85 @@ mod tests {
     }
 
     #[test]
-    fn write_record_atomic_rejects_lowercase_content_and_touches_nothing() {
+    fn write_record_atomic_rejects_oversized_content_outside_trash() {
         let (store, dir) = temp_store();
         let record = MemoryRecord::new(
             "a/RECORD".to_string(),
             "agent:pi".to_string(),
             "S".to_string(),
             vec![],
-            "lowercase content".to_string(),
+            "x".repeat(2004),
         );
         let rel = Path::new("a/RECORD");
         let result = store.write_record_atomic(rel, &record);
-        assert!(matches!(
-            result,
-            Err(StoreError::Validation(ref e)) if e.rule_id == crate::validation::RULE_UPPERCASE_REQUIRED
-        ));
-        assert!(
-            !dir.join("a/RECORD").exists(),
-            "no file must be created on validation failure"
+        assert!(matches!(result, Err(StoreError::RecordTooLarge { tokens: 501 })));
+        assert!(result.unwrap_err().to_string().starts_with("RECORD_TOO_LARGE:"));
+        assert!(!dir.join("a/RECORD").exists());
+
+        let mut trashed = record.clone();
+        trashed.path = "trash/a/RECORD".to_string();
+        store
+            .write_record_atomic(Path::new("trash/a/RECORD"), &trashed)
+            .unwrap();
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn task_update_requires_fields_and_rejects_memory_status() {
+        let (store, dir) = temp_store();
+        let rel = Path::new("a/RECORD");
+        let record = MemoryRecord::new(
+            "a/RECORD".to_string(),
+            "agent:pi".to_string(),
+            "S".to_string(),
+            vec![],
+            "V1".to_string(),
         );
+        store.write_record_atomic(rel, &record).unwrap();
+        let missing = store.write_with_expected_revision_and_tags(
+            rel,
+            1,
+            "V2".to_string(),
+            "agent:pi",
+            None,
+            Some(("task".to_string(), Some("open".to_string()), None)),
+        );
+        assert!(matches!(missing, Err(StoreError::InvalidTask(_))));
+        let not_task = store.write_with_expected_revision_and_tags(
+            rel,
+            1,
+            "V2".to_string(),
+            "agent:pi",
+            None,
+            Some((String::new(), Some("done".to_string()), None)),
+        );
+        assert!(not_task.unwrap_err().to_string().starts_with("NOT_A_TASK"));
+        let task = store
+            .write_with_expected_revision_and_tags(
+                rel,
+                1,
+                "V2".to_string(),
+                "agent:pi",
+                None,
+                Some(("task".to_string(), Some("Open".to_string()), Some("2026-11-01".to_string()))),
+            )
+            .unwrap();
+        assert_eq!(task.status.as_deref(), Some("open"));
+        let reread = store.read_record(rel).unwrap();
+        assert_eq!(reread.record_type, "TASK");
+        assert_eq!(reread.date.as_deref(), Some("2026-11-01"));
+        let done = store
+            .write_with_expected_revision_and_tags(
+                rel,
+                2,
+                "V3".to_string(),
+                "agent:pi",
+                None,
+                Some((String::new(), Some("done".to_string()), None)),
+            )
+            .unwrap();
+        assert_eq!(done.status.as_deref(), Some("done"));
+        assert_eq!(done.date.as_deref(), Some("2026-11-01"));
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1326,6 +1491,13 @@ mod tests {
         let persisted = reopened.read_record(rel).unwrap();
         assert_eq!(persisted.last_read, touched.last_read);
         assert_eq!(persisted.last_read_by, "agent:reader");
+        let mtime = fs::metadata(dir.join(rel)).unwrap().modified().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let again = store
+            .read_record_with_touch(rel, "agent:other", Some(record.revision))
+            .unwrap();
+        assert_eq!(again.last_read_by, "agent:reader");
+        assert_eq!(fs::metadata(dir.join(rel)).unwrap().modified().unwrap(), mtime);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -1415,8 +1587,8 @@ mod tests {
         let before = store.read_record(rel).unwrap();
 
         let result =
-            store.write_with_expected_revision(rel, 1, "invalid lowercase".to_string(), "agent:pi");
-        assert!(matches!(result, Err(StoreError::Validation(_))));
+            store.write_with_expected_revision(rel, 1, "x".repeat(2004), "agent:pi");
+        assert!(matches!(result, Err(StoreError::RecordTooLarge { .. })));
 
         let after = store.read_record(rel).unwrap();
         assert_eq!(after.last_write, before.last_write);

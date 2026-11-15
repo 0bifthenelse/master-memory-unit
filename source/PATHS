@@ -1,5 +1,8 @@
 use std::path::{Component, Path, PathBuf};
 
+/// Default persistent memory root on the storage box.
+pub const DEFAULT_MEMORY_ROOT: &str = "/master/storage/alpha/memory";
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PathError {
     #[error("path is empty")]
@@ -255,6 +258,91 @@ pub fn confine_to_root(root: &Path, candidate: &Path) -> Result<PathBuf, PathErr
     Ok(full)
 }
 
+/// Lowercases directory components and uppercases the final component when
+/// it names a record. Only ASCII case changes.
+pub fn canonical_case(raw: &str, final_is_file: bool) -> String {
+    let parts: Vec<&str> = raw.split('/').collect();
+    let last = parts.len().saturating_sub(1);
+    parts
+        .iter()
+        .enumerate()
+        .map(|(index, part)| {
+            if final_is_file && index == last {
+                part.to_ascii_uppercase()
+            } else {
+                part.to_ascii_lowercase()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn sanitize_segment(segment: &str) -> String {
+    let mut out = String::with_capacity(segment.len());
+    for ch in segment.chars() {
+        let mapped = if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' };
+        if mapped == '_' && out.ends_with('_') {
+            continue;
+        }
+        out.push(mapped);
+    }
+    out.trim_matches('_').to_string()
+}
+
+/// Builds a valid canonical path suggestion from arbitrary user input.
+pub fn suggest_memory_path(raw: &str, final_is_file: bool) -> Option<String> {
+    let raw_segments: Vec<&str> = raw
+        .trim()
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != "." && *segment != "..")
+        .collect();
+    let last = raw_segments.len().checked_sub(1)?;
+    let mut segments = Vec::with_capacity(raw_segments.len());
+    for (index, segment) in raw_segments.iter().enumerate() {
+        let mut segment = *segment;
+        if final_is_file && index == last {
+            if let Some((stem, ext)) = segment.rsplit_once('.') {
+                if !stem.is_empty()
+                    && (1..=5).contains(&ext.len())
+                    && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    segment = stem;
+                }
+            }
+        }
+        let cleaned = sanitize_segment(segment);
+        if !cleaned.is_empty() {
+            segments.push(cleaned);
+        }
+    }
+    if segments.is_empty() {
+        return None;
+    }
+    let cased = canonical_case(&segments.join("/"), final_is_file);
+    let canonical = canonicalize_memory_path(Path::new(&cased), final_is_file).ok()?;
+    let text = canonical.to_str()?.to_string();
+    let first = text.split('/').next().unwrap_or_default();
+    if text.is_empty() || matches!(first, "unit" | "internal" | "trash") {
+        return None;
+    }
+    Some(text)
+}
+
+/// Fixes ASCII case, then validates. Errors carry a suggested valid path.
+pub fn resolve_input_path(raw: &str, final_is_file: bool) -> Result<String, String> {
+    if raw.is_empty() && !final_is_file {
+        return Ok(String::new());
+    }
+    let cased = canonical_case(raw, final_is_file);
+    match validate_relative_path(Path::new(&cased), final_is_file) {
+        Ok(()) => Ok(cased),
+        Err(error) => Err(format!(
+            "INVALID_PATH: {error}. suggested_path={}",
+            suggest_memory_path(raw, final_is_file).unwrap_or_else(|| "NONE".to_string())
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,21 +354,21 @@ mod tests {
     }
 
     #[test]
-    fn rejects_uppercase_directory() {
-        let rel = Path::new("Blockchain/audit/REENTRANCY");
+    fn resolve_input_path_fixes_case_and_suggests() {
         assert_eq!(
-            validate_relative_path(rel, true),
-            Err(PathError::InvalidDirName("Blockchain".to_string()))
+            resolve_input_path("Project/Foo/Note", true),
+            Ok("project/foo/NOTE".to_string())
         );
-    }
-
-    #[test]
-    fn rejects_lowercase_file() {
-        let rel = Path::new("blockchain/audit/reentrancy");
+        let err = resolve_input_path("Project/Foo/notes", true).unwrap_err();
+        assert!(err.contains("suggested_path=project/foo/NOTE"), "{err}");
+        let err = resolve_input_path("project/My App/notes.md", true).unwrap_err();
+        assert!(err.starts_with("INVALID_PATH:"), "{err}");
         assert_eq!(
-            validate_relative_path(rel, true),
-            Err(PathError::InvalidFileName("reentrancy".to_string()))
+            suggest_memory_path("project/My App/notes.md", true),
+            Some("project/my_app/NOTE".to_string())
         );
+        assert_eq!(suggest_memory_path("unit/X", true), None);
+        assert_eq!(resolve_input_path("", false), Ok(String::new()));
     }
 
     #[test]

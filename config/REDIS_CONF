@@ -1,14 +1,17 @@
 port 0
-unixsocket /master/memory/internal/redis/REDIS.SOCK
+unixsocket /run/mmu-stm/REDIS.SOCK
 unixsocketperm 700
-maxmemory 8gb
+pidfile /run/mmu-stm/REDIS_PID
+maxmemory 512mb
 maxmemory-policy allkeys-lru
+dir /master/storage/alpha/memory-short
+dbfilename dump.rdb
+save 300 1 60 100
 appendonly no
-save ""
-dir /master/memory/internal/redis
+stop-writes-on-bgsave-error no
+rdbcompression yes
 protected-mode yes
 daemonize no
-pidfile /master/memory/internal/redis/REDIS_PID
 loglevel notice
 logfile ""
 databases 1

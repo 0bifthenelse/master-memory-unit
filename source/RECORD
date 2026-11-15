@@ -50,7 +50,68 @@ pub struct MemoryRecord {
     pub content_sha256: String,
     pub content_bytes: u64,
     pub token_estimate: u64,
+    /// Task status (`open`, `done`, `cancelled`); only for TYPE=TASK.
+    pub status: Option<String>,
+    /// Task due or review date (YYYY-MM-DD); only for TYPE=TASK.
+    pub date: Option<String>,
     pub content: String,
+}
+
+/// Hard per-record cap on `estimate_tokens(content)` outside trash.
+pub const MAX_RECORD_TOKENS: u64 = 500;
+
+/// Validates and normalizes task status/date values.
+pub fn validate_task_fields(status: &str, date: &str) -> Result<(String, String), String> {
+    const INVALID: &str = "INVALID_TASK: status must be open|done|cancelled and date YYYY-MM-DD";
+    let status = status.trim().to_lowercase();
+    if !matches!(status.as_str(), "open" | "done" | "cancelled") {
+        return Err(INVALID.to_string());
+    }
+    let date = date.trim();
+    parse_task_date(date).ok_or_else(|| INVALID.to_string())?;
+    Ok((status, date.to_string()))
+}
+
+fn parse_task_date(date: &str) -> Option<time::Date> {
+    let mut parts = date.splitn(3, '-');
+    let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
+    if year.len() != 4 || month.len() != 2 || day.len() != 2 {
+        return None;
+    }
+    let month = time::Month::try_from(month.parse::<u8>().ok()?).ok()?;
+    time::Date::from_calendar_date(year.parse().ok()?, month, day.parse().ok()?).ok()
+}
+
+/// Days after LAST_WRITE before a done/cancelled task expires.
+pub const CLOSED_TASK_TTL_DAYS: i64 = 7;
+/// Days past DATE before an open task expires.
+pub const OPEN_TASK_GRACE_DAYS: i64 = 14;
+
+/// Returns the expiry reason for a task at `now`, or None while it is live.
+pub fn task_expiry_reason(
+    status: &str,
+    date: &str,
+    last_write: &str,
+    now: OffsetDateTime,
+) -> Option<&'static str> {
+    match status {
+        "done" | "cancelled" => {
+            let written = OffsetDateTime::parse(last_write, &Rfc3339).ok()?;
+            (now - written > time::Duration::days(CLOSED_TASK_TTL_DAYS)).then_some("closed_expired")
+        }
+        "open" => {
+            let due = parse_task_date(date)?;
+            (now.date() > due + time::Duration::days(OPEN_TASK_GRACE_DAYS)).then_some("overdue_expired")
+        }
+        _ => None,
+    }
+}
+
+/// True when `raw` is missing, unparsable, or an RFC3339 instant older than
+/// `seconds`.
+pub fn rfc3339_stale(raw: Option<&str>, seconds: i64) -> bool {
+    raw.and_then(|value| OffsetDateTime::parse(value.trim(), &Rfc3339).ok())
+        .is_none_or(|at| (OffsetDateTime::now_utc() - at).whole_seconds() >= seconds)
 }
 
 pub fn now_rfc3339() -> String {
@@ -115,6 +176,8 @@ impl MemoryRecord {
             content_sha256: hash,
             content_bytes,
             token_estimate,
+            status: None,
+            date: None,
             content,
         }
     }
@@ -168,6 +231,15 @@ impl MemoryRecord {
             .clone()
             .unwrap_or_else(|| "NEVER".to_string());
         let tags = self.tags.join(",");
+        let task_fields = if self.record_type == "TASK" {
+            format!(
+                "STATUS={}\nDATE={}\n",
+                self.status.as_deref().unwrap_or_default(),
+                self.date.as_deref().unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
         format!(
             "LAST_READ={last_read}\n\
              LAST_WRITE={last_write}\n\
@@ -183,6 +255,7 @@ impl MemoryRecord {
              CONTENT_SHA256={hash}\n\
              CONTENT_BYTES={bytes}\n\
              TOKEN_ESTIMATE={tokens}\n\
+             {task_fields}\
              CONTENT_BEGIN\n\
              {content}\n\
              CONTENT_END\n",
@@ -253,11 +326,18 @@ impl MemoryRecord {
             tags_raw.split(',').map(|s| s.to_string()).collect()
         };
 
+        let record_type = get("TYPE")?;
+        let (status, date) = if record_type == "TASK" {
+            (Some(get("STATUS")?), Some(get("DATE")?))
+        } else {
+            (fields.get("STATUS").cloned(), fields.get("DATE").cloned())
+        };
+
         let record = MemoryRecord {
             last_read,
             last_write: get("LAST_WRITE")?,
             revision,
-            record_type: get("TYPE")?,
+            record_type,
             path: get("PATH")?,
             created: get("CREATED")?,
             created_by: get("CREATED_BY")?,
@@ -268,6 +348,8 @@ impl MemoryRecord {
             content_sha256: get("CONTENT_SHA256")?,
             content_bytes,
             token_estimate,
+            status,
+            date,
             content: content.to_string(),
         };
 
