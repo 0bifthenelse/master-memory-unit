@@ -5,3 +5,6 @@ graphify-out
 /target/
 **/__pycache__/
 *.py[cod]
+/dist/
+/.omp/
+/install.local.sh

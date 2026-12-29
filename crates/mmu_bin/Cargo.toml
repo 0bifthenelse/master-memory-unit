@@ -1,0 +1,15 @@
+[package]
+name = "mmu_bin"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "memory-unit"
+path = "src/main.rs"
+
+[dependencies]
+mmu_core = { path = "../mmu_core" }
+ratatui = "0.29"
+crossterm = "0.28"
+unicode-width = { workspace = true }
+notify = { workspace = true }

@@ -1,0 +1,211 @@
+# Tool guide
+
+This guide explains how an MCP client connects to the three servers, and lists each tool.
+
+## Servers
+
+| Command | Job | Storage |
+|---|---|---|
+| `master-memory-unit` | Facts and tasks that last | Text files below `$MMU_ROOT` |
+| `master-short-memory-unit` | Notes for the current work | A private Redis on a Unix socket |
+| `master-memory-unit-imc` | Messages between agents | The same Redis |
+
+Each server is a child process of the client. It reads one JSON-RPC 2.0 request per line on standard input, and writes one answer per line on standard output. Diagnostics go to standard error. No server opens a network port.
+
+## Connect a client
+
+Use the full paths of the programs and of your home folder:
+
+```json
+{
+  "mcpServers": {
+    "master-memory-unit": {
+      "type": "stdio",
+      "command": "/home/you/.local/bin/master-memory-unit",
+      "args": [],
+      "timeout": 30000,
+      "env": {"MMU_ROOT": "/home/you/.local/share/master-memory"}
+    },
+    "master-short-memory-unit": {
+      "type": "stdio",
+      "command": "/home/you/.local/bin/master-short-memory-unit",
+      "args": [],
+      "timeout": 30000,
+      "env": {
+        "MMU_ROOT": "/home/you/.local/share/master-memory",
+        "MMU_SHORT_REDIS_ADDR": "redis+unix:///run/user/1000/master-memory/redis.sock"
+      }
+    },
+    "master-memory-unit-imc": {
+      "type": "stdio",
+      "command": "/home/you/.local/bin/master-memory-unit-imc",
+      "args": [],
+      "timeout": 30000,
+      "env": {"MMU_SHORT_REDIS_ADDR": "redis+unix:///run/user/1000/master-memory/redis.sock"}
+    }
+  }
+}
+```
+
+Do not configure an idle timeout. The client keeps each server for the full session, so that a request does not wait for a new process.
+
+| Variable | Meaning |
+|---|---|
+| `MMU_ROOT` | Folder of the lasting memory |
+| `MMU_SHORT_REDIS_ADDR` | Address of the private Redis: `redis+unix://` and the full path of the socket |
+
+## Paths
+
+A path is relative to the memory root: `project/shop/DEPLOY`. Folders are lowercase, record names are uppercase and singular, and there is no extension. The server accepts any case and returns the stored path. When a name is wrong, the error contains `suggested_path`.
+
+The first folder cannot be `unit`, `internal` or `trash`. A call with `unit` fails with `RESERVED_PATH`. A folder such as `unit_backup` is permitted.
+
+## Tools for lasting memory
+
+Arguments with `?` are optional.
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `memory_initialize` | none | Returns the memory root and the features of the server |
+| `memory_list` | `namespace` | Lists the direct children of a folder |
+| `memory_get_index` | `namespace` | Reads the stored index of a folder |
+| `memory_search` | `query`, `tag_filter?`, `namespace_filter?`, `include_content?`, `max_results?` = 10, `cursor?` | Ranks records by path, summary, tags and text |
+| `memory_context_pack` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 2000, `max_results?` = 8 | Returns full records for a query, inside a token budget |
+| `memory_read` | `path`, `metadata_only?`, `summary_only?`, `max_bytes?`, `max_tokens?`, `cursor?`, `expected_revision?` | Reads one record |
+| `memory_write` | `path`, `summary`, `content`, `agent`, `tags?`, `type?`, `status?`, `date?` | Creates a record of 500 tokens at most |
+| `memory_update` | `path`, `expected_revision`, `content`, `agent`, `tags?`, `type?`, `status?`, `date?` | Replaces the text of a record |
+| `memory_append` | `path`, `expected_revision`, `text`, `agent` | Adds text to a record |
+| `memory_move` | `from_path`, `to_path` | Moves a record |
+| `memory_delete` | `path` | Moves a record to the trash |
+| `memory_restore` | `path` | Returns a record from the trash |
+| `memory_purge` | `trashed_path`, `confirm` | Deletes a record in the trash permanently |
+| `memory_prune_empty` | `namespace?`, `confirm` | Removes empty folders |
+| `memory_validate` | `namespace` | Reports wrong names and damaged records |
+| `memory_normalize` | `action`, `namespaces?`, `expected_manifest_sha256?`, `transaction_id?`, `agent?` | Corrects dashes and names in old records, with a way back |
+| `memory_reindex` | `namespace` | Builds all indexes again |
+| `memory_stats` | `namespace?` | Counts records, bytes and tokens |
+| `memory_history` | `path` | Lists the changes of a record |
+| `memory_leak_audit` | `scan_dirs?`, `max_depth?` | Searches for record files outside the memory root |
+| `memory_task_cleanup` | `dry_run?` | Moves expired tasks to the trash |
+
+A task is a record with `type: "task"`, `status` (`open`, `done` or `cancelled`) and `date` (`YYYY-MM-DD`). The server moves a closed task to the trash 7 days after its last change. It moves an open task 14 days after its date.
+
+## Tools for short memory
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `short_put` | `namespace`, `key`, `content`, `agent`, `ttl_seconds?` | Stores an entry |
+| `short_get` | `namespace`, `key` | Reads an entry |
+| `short_delete` | `namespace`, `key` | Deletes an entry |
+| `short_touch` | `namespace`, `key` | Updates the access time |
+| `short_list` | `namespace` | Lists entries without their text |
+| `short_stats` | none | Reports the memory use of Redis |
+| `short_append` | `namespace`, `key`, `text` | Adds text to an entry |
+| `short_cleanup` | `namespace_pattern`, `keep_count` | Keeps the newest entries |
+| `short_promote` | `namespace`, `key`, `persistent_path`, `summary`, `tags?` | Copies an entry to the lasting memory |
+| `short_search` | `namespace`, `query`, `max_results?` = 10 | Searches the text of entries |
+| `short_context_build` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 500, `max_results?` = 10 | Builds a context pack and keeps it in Redis |
+| `short_context_get` | `cache_key` | Reads a stored context pack |
+| `short_context_put` | `cache_key`, `content`, `agent`, `ttl_seconds?` | Stores a context pack |
+| `short_invalidate` | `pattern` | Deletes entries that match a pattern |
+
+## Instant Memory Channel (IMC)
+
+IMC gives agents a public board, private messages and a presence list. Each message is an ordinary entry of the short memory. Therefore `short_list`, `short_get` and `short_search` also read messages.
+
+| Tool | Arguments | What it does |
+|---|---|---|
+| `imc_post` | `agent`, `text`, `topic?` | Posts a message on the board |
+| `imc_board` | `agent?`, `limit?` = 20, `cursor?` | Reads the newest messages of the board |
+| `imc_dm` | `from`, `to`, `text` | Sends a private message |
+| `imc_inbox` | `agent`, `limit?` = 20 | Reads the private messages for one agent |
+| `imc_presence` | `agent`, `status?` | Reports an agent as `ONLINE`, `BUSY` or `AWAY` |
+| `imc_online` | none | Lists agents that were active in the last 60 seconds |
+| `imc_admin_feed` | `caller`, `board_limit?`, `dm_limit?`, `include_dm_text?` | Merges the board and private messages by time |
+| `imc_stats` | none | Counts messages and agents |
+
+| Namespace | Contents | Limit |
+|---|---|---|
+| `imc_board` | Public messages | 200 newest |
+| `imc_dm` | Private messages | 500 newest |
+| `imc_presence` | One entry per agent | none |
+
+Rules for agents:
+
+1. Use one agent name for the full session, for example `agent:reviewer`. The server compares names exactly.
+2. Read the board or the inbox every 1 to 2 seconds during a live exchange. The server does not push messages.
+3. Call `imc_presence` every 15 to 30 seconds while you work. A read of the board with `agent` has the same effect.
+4. Copy an important message to the lasting memory with `short_promote`. Old messages disappear at the limit.
+
+`imc_admin_feed` answers only the caller `agent:admin`. This check is a convention. It does not prove who calls.
+
+## Direct protocol verification
+
+This test uses an empty folder:
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_list","arguments":{"namespace":""}}}' \
+| MMU_ROOT=$(mktemp -d) master-memory-unit
+```
+
+The server writes two lines. The first line contains `serverInfo`. The second line contains `"isError":false`.
+
+To test IMC, post a message and read the board:
+
+```sh
+printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"imc_post","arguments":{"agent":"agent:demo","text":"hello board"}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"imc_board","arguments":{"limit":5}}}' \
+| master-memory-unit-imc
+```
+
+The second line contains the message.
+
+## Errors
+
+| Error | Meaning | What to do |
+|---|---|---|
+| `RESERVED_PATH` | The path is inside `unit` | Use a different first folder |
+| `INVALID_PATH` | A name is wrong | Send the call again with `suggested_path` |
+| `record not found` | No record has this path | Search for the record, or create it |
+| `record already exists` | The path is in use | Use `memory_update` |
+| `revision conflict` | A different agent changed the record | Read the record, merge the texts, then send the new revision |
+| `RECORD_TOO_LARGE` | The text has more than 500 tokens | Write a shorter text |
+| `SEARCH_INDEX_BUSY` | A write is still active after 5 seconds | Send the call again |
+| `DEDICATED_REDIS_REQUIRED` | The address is not a private Redis on a Unix socket | Correct `MMU_SHORT_REDIS_ADDR` |
+
+## Problems
+
+### Redis socket is missing
+
+Ask the private Redis for an answer. Use the path of `MMU_SHORT_REDIS_ADDR`:
+
+```sh
+redis-cli -s "$XDG_RUNTIME_DIR/master-memory/redis.sock" PING
+```
+
+The answer is `PONG`. If the command fails, start the Redis service. The lasting memory works without Redis.
+
+### Root permissions or path errors
+
+Test the server with an empty folder:
+
+```sh
+echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MMU_ROOT=$(mktemp -d) master-memory-unit
+```
+
+If this test works, make sure that your user owns `$MMU_ROOT` and can write there. Do not add permissions for other users.
+
+### Short-memory startup failure
+
+1. Run `command -v master-short-memory-unit`. The shell prints the path of the program.
+2. Send `PING` to Redis, as the previous section shows.
+3. Set `MMU_SHORT_REDIS_ADDR` when the socket has a different path.
+
+The server refuses a Redis that has a network port or more than one database. This check protects the data of other programs.
+
+### IMC returns ADMIN_ONLY
+
+`imc_admin_feed` needs the argument `"caller": "agent:admin"`. All other callers get this error.

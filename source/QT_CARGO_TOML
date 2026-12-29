@@ -1,8 +1,0 @@
-[package]
-name = "mmu_qt"
-version.workspace = true
-edition.workspace = true
-
-[dependencies]
-mmu_core = { path = "../mmu_core", features = ["watcher"] }
-qmetaobject = "0.2"
