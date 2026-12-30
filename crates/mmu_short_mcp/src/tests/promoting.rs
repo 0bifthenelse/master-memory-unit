@@ -34,8 +34,9 @@ fn promote_creates_a_readable_persistent_record() {
 #[test]
 fn promote_publishes_start_then_complete_around_persistent_path() {
     let (mut handler, _server, memory_root) = temp_handler();
-    let store = MemoryStore::open(&memory_root).unwrap();
-    let mut subscriber = mmu_core::ActivitySubscriber::bind(&store).unwrap();
+    let activity_socket = memory_root.join("activity.sock");
+    let mut subscriber = mmu_core::ActivitySubscriber::bind_at(activity_socket.clone()).unwrap();
+    handler.publisher = mmu_core::ActivityPublisher::at(activity_socket);
 
     let put_call = json!({
         "name": "short_put",

@@ -450,6 +450,7 @@ fn read_touch_persists_last_read_after_store_reopen() {
         fs::metadata(dir.join(rel)).unwrap().modified().unwrap(),
         mtime
     );
+    assert_eq!(fs::read_to_string(dir.join(rel)).unwrap(), raw);
     fs::remove_dir_all(&dir).ok();
 }
 
@@ -545,5 +546,27 @@ fn failed_revisioned_write_does_not_change_last_write_or_revision() {
     assert_eq!(after.last_write, before.last_write);
     assert_eq!(after.revision, before.revision);
     assert_eq!(after.content, before.content);
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn record_can_be_read_while_its_lock_is_held() {
+    let (store, dir) = temp_store();
+    let rel = Path::new("a/RECORD");
+    let record = MemoryRecord::new(
+        "a/RECORD".to_string(),
+        "agent:test".to_string(),
+        "SUMMARY".to_string(),
+        vec![],
+        "CONTENT".to_string(),
+    );
+    store.write_record_atomic(rel, &record).unwrap();
+    let _held = super::locks::RecordLock::acquire(&store, "a/RECORD").unwrap();
+    let read = store
+        .read_record_with_touch(rel, "agent:reader", Some(record.revision))
+        .unwrap();
+    assert_eq!(read.content, "CONTENT");
+    assert_eq!(read.revision, record.revision);
+    assert!(read.last_read.is_none());
     fs::remove_dir_all(&dir).ok();
 }

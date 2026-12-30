@@ -74,9 +74,9 @@ fn kind_byte_round_trips_all_types() {
 
 #[test]
 fn publisher_subscriber_same_process_round_trip() {
-    let (store, dir) = temp_store();
-    let mut subscriber = ActivitySubscriber::bind(&store).unwrap();
-    let publisher = ActivityPublisher::new(&store);
+    let (_store, dir) = temp_store();
+    let mut subscriber = ActivitySubscriber::bind_at(dir.join("activity.sock")).unwrap();
+    let publisher = ActivityPublisher::at(dir.join("activity.sock"));
 
     publisher
         .publish(ActivityEventType::Read, "samples/tui/ORIENTATION")
@@ -98,9 +98,9 @@ fn publisher_subscriber_same_process_round_trip() {
 
 #[test]
 fn subscriber_poll_returns_at_most_limit_events() {
-    let (store, dir) = temp_store();
-    let mut subscriber = ActivitySubscriber::bind(&store).unwrap();
-    let publisher = ActivityPublisher::new(&store);
+    let (_store, dir) = temp_store();
+    let mut subscriber = ActivitySubscriber::bind_at(dir.join("activity.sock")).unwrap();
+    let publisher = ActivityPublisher::at(dir.join("activity.sock"));
 
     for i in 0..10 {
         publisher
@@ -117,9 +117,9 @@ fn subscriber_poll_returns_at_most_limit_events() {
 
 #[test]
 fn rejected_paths_do_not_appear_in_poll() {
-    let (store, dir) = temp_store();
-    let mut subscriber = ActivitySubscriber::bind(&store).unwrap();
-    let publisher = ActivityPublisher::new(&store);
+    let (_store, dir) = temp_store();
+    let mut subscriber = ActivitySubscriber::bind_at(dir.join("activity.sock")).unwrap();
+    let publisher = ActivityPublisher::at(dir.join("activity.sock"));
 
     // This should fail at publish side
     assert!(publisher
@@ -138,8 +138,8 @@ fn rejected_paths_do_not_appear_in_poll() {
 
 #[test]
 fn missing_subscriber_does_not_block_publisher() {
-    let (store, dir) = temp_store();
-    let publisher = ActivityPublisher::new(&store);
+    let (_store, dir) = temp_store();
+    let publisher = ActivityPublisher::at(dir.join("activity.sock"));
 
     // No subscriber; publish returns NotFound
     let result = publisher.publish(ActivityEventType::Read, "some/path");
@@ -151,10 +151,10 @@ fn missing_subscriber_does_not_block_publisher() {
 
 #[test]
 fn second_bind_fails_with_already_exists() {
-    let (store, dir) = temp_store();
-    let _s1 = ActivitySubscriber::bind(&store).unwrap();
+    let (_store, dir) = temp_store();
+    let _s1 = ActivitySubscriber::bind_at(dir.join("activity.sock")).unwrap();
 
-    let result = ActivitySubscriber::bind(&store);
+    let result = ActivitySubscriber::bind_at(dir.join("activity.sock"));
     assert!(result.is_err());
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
 
@@ -163,33 +163,30 @@ fn second_bind_fails_with_already_exists() {
 
 #[test]
 fn drop_cleans_up_socket_and_lock() {
-    let (store, dir) = temp_store();
+    let (_store, dir) = temp_store();
+    let sock = dir.join("activity.sock");
+    let lock = lock_path_for(&sock);
     {
-        let _subscriber = ActivitySubscriber::bind(&store).unwrap();
-        let lp = lock_path(&store);
-        let sp = sock_path(&store);
-        assert!(lp.exists());
-        assert!(sp.exists());
+        let _subscriber = ActivitySubscriber::bind_at(sock.clone()).unwrap();
+        assert!(lock.exists());
+        assert!(sock.exists());
     }
     // After drop, socket and lock should be gone
-    let lp = lock_path(&store);
-    let sp = sock_path(&store);
-    assert!(!lp.exists());
-    assert!(!sp.exists());
+    assert!(!lock.exists());
+    assert!(!sock.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn stale_lock_removed_when_pid_dead() {
-    let (store, dir) = temp_store();
+    let (_store, dir) = temp_store();
+    let sock = dir.join("activity.sock");
+    let lp = lock_path_for(&sock);
     // Write a stale lock with a non-existent PID
-    let lock_dir = activity_dir(&store);
-    fs::create_dir_all(&lock_dir).unwrap();
-    let lp = lock_path(&store);
     fs::write(&lp, b"999999999\n").unwrap();
 
     // Bind should succeed (the stale PID won't be in /proc)
-    let _subscriber = ActivitySubscriber::bind(&store).unwrap();
+    let _subscriber = ActivitySubscriber::bind_at(sock.clone()).unwrap();
     // Lock should exist now with our real PID
     assert!(lp.exists());
     let content = fs::read_to_string(&lp).unwrap();
@@ -200,9 +197,9 @@ fn stale_lock_removed_when_pid_dead() {
 
 #[test]
 fn empty_path_is_valid_root_pulse() {
-    let (store, dir) = temp_store();
-    let mut subscriber = ActivitySubscriber::bind(&store).unwrap();
-    let publisher = ActivityPublisher::new(&store);
+    let (_store, dir) = temp_store();
+    let mut subscriber = ActivitySubscriber::bind_at(dir.join("activity.sock")).unwrap();
+    let publisher = ActivityPublisher::at(dir.join("activity.sock"));
 
     publisher.publish(ActivityEventType::Read, "").unwrap();
 
@@ -340,9 +337,9 @@ mod wire_tests {
 
     #[test]
     fn start_and_complete_publish_round_trip_end_to_end() {
-        let (store, dir) = temp_store();
-        let mut subscriber = ActivitySubscriber::bind(&store).unwrap();
-        let publisher = ActivityPublisher::new(&store);
+        let (_store, dir) = temp_store();
+        let mut subscriber = ActivitySubscriber::bind_at(dir.join("activity.sock")).unwrap();
+        let publisher = ActivityPublisher::at(dir.join("activity.sock"));
 
         publisher
             .publish_start(1, ActivityEventType::Write, "cortex/RULE")
@@ -368,9 +365,9 @@ mod wire_tests {
 
     #[test]
     fn activity_scope_publishes_start_then_complete_on_drop() {
-        let (store, dir) = temp_store();
-        let mut subscriber = ActivitySubscriber::bind(&store).unwrap();
-        let publisher = ActivityPublisher::new(&store);
+        let (_store, dir) = temp_store();
+        let mut subscriber = ActivitySubscriber::bind_at(dir.join("activity.sock")).unwrap();
+        let publisher = ActivityPublisher::at(dir.join("activity.sock"));
         let gen = OpIdGen::new();
 
         {

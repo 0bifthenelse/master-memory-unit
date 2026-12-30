@@ -209,12 +209,17 @@ fn read_index_file(dir: &Path) -> Option<IndexFile> {
     IndexFile::parse(&raw)
 }
 
-/// Regenerates the INDEX for `rel_dir` from its direct children only: memory
+/// Computes the INDEX for `rel_dir` from its direct children only: memory
 /// records are read directly, subdirectory aggregates come from each
 /// subdirectory's already-current INDEX file rather than a recursive scan.
-pub fn regenerate_index(store: &MemoryStore, rel_dir: &Path) -> Result<IndexFile, StoreError> {
-    let dir_path = store.resolve_dir(rel_dir)?;
+/// Nothing is written and no directory is created; a missing directory gives
+/// an empty index.
+pub fn aggregate_index(store: &MemoryStore, rel_dir: &Path) -> Result<IndexFile, StoreError> {
+    let dir_path = store.resolve_dir_for_read(rel_dir)?;
+    aggregate_index_at(rel_dir, &dir_path)
+}
 
+fn aggregate_index_at(rel_dir: &Path, dir_path: &Path) -> Result<IndexFile, StoreError> {
     let mut entries = Vec::new();
     let mut direct_dir_count = 0u64;
     let mut direct_memory_count = 0u64;
@@ -223,7 +228,12 @@ pub fn regenerate_index(store: &MemoryStore, rel_dir: &Path) -> Result<IndexFile
     let mut recursive_tokens = 0u64;
     let mut latest_write = String::new();
 
-    for entry in std::fs::read_dir(&dir_path)? {
+    let children = match std::fs::read_dir(dir_path) {
+        Ok(children) => Some(children),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(StoreError::Io(error)),
+    };
+    for entry in children.into_iter().flatten() {
         let entry = entry?;
         let file_type = entry.file_type()?;
         let name = entry.file_name().to_string_lossy().to_string();
@@ -310,7 +320,7 @@ pub fn regenerate_index(store: &MemoryStore, rel_dir: &Path) -> Result<IndexFile
     let namespace = namespace_string(rel_dir);
     let parent_namespace = parent_namespace_string(rel_dir);
 
-    let index = IndexFile {
+    Ok(IndexFile {
         last_read: None,
         last_write: latest_write,
         namespace,
@@ -321,10 +331,63 @@ pub fn regenerate_index(store: &MemoryStore, rel_dir: &Path) -> Result<IndexFile
         recursive_bytes,
         recursive_tokens,
         entries,
-    };
+    })
+}
 
-    atomic_write_bytes(&dir_path, INDEX_FILE_NAME, index.serialize().as_bytes())?;
+/// True when `stored` already has the computed content. Ignores `last_read`,
+/// the synthetic `last_write` of two empty indexes, and the `last_write` of
+/// directory entries that hold no records.
+fn same_index_content(stored: &IndexFile, computed: &IndexFile) -> bool {
+    if stored.namespace != computed.namespace
+        || stored.parent_namespace != computed.parent_namespace
+        || stored.direct_dir_count != computed.direct_dir_count
+        || stored.direct_memory_count != computed.direct_memory_count
+        || stored.recursive_memory_count != computed.recursive_memory_count
+        || stored.recursive_bytes != computed.recursive_bytes
+        || stored.recursive_tokens != computed.recursive_tokens
+        || stored.entries.len() != computed.entries.len()
+    {
+        return false;
+    }
+    if stored.entries.is_empty() {
+        return true;
+    }
+    stored
+        .entries
+        .iter()
+        .zip(&computed.entries)
+        .all(|(a, b)| same_entry_content(a, b))
+}
 
+fn same_entry_content(a: &IndexEntry, b: &IndexEntry) -> bool {
+    a.kind == b.kind
+        && a.name == b.name
+        && a.summary == b.summary
+        && a.tags == b.tags
+        && a.child_count == b.child_count
+        && a.recursive_record_count == b.recursive_record_count
+        && a.content_bytes == b.content_bytes
+        && a.token_estimate == b.token_estimate
+        && a.revision == b.revision
+        && a.hash_prefix == b.hash_prefix
+        && (a.last_write == b.last_write
+            || (a.kind == EntryKind::Dir
+                && a.recursive_record_count == 0
+                && b.recursive_record_count == 0))
+}
+
+/// Regenerates the INDEX for `rel_dir`, creating the directory when needed
+/// and writing the file only when its content changed.
+pub fn regenerate_index(store: &MemoryStore, rel_dir: &Path) -> Result<IndexFile, StoreError> {
+    let dir_path = store.resolve_dir(rel_dir)?;
+    let index = aggregate_index_at(rel_dir, &dir_path)?;
+    let stored = read_index_file(&dir_path);
+    if stored
+        .as_ref()
+        .is_none_or(|stored| !same_index_content(stored, &index))
+    {
+        atomic_write_bytes(&dir_path, INDEX_FILE_NAME, index.serialize().as_bytes())?;
+    }
     Ok(index)
 }
 

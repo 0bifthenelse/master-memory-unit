@@ -2,9 +2,11 @@
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 pub(crate) const TASK_CLEANUP_STAMP: &str = "TASK_CLEANUP_LAST";
 const TASK_CLEANUP_INTERVAL_SECONDS: i64 = 24 * 3600;
+const CLEANUP_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 impl crate::McpHandler {
     pub(crate) fn tool_memory_task_cleanup(&mut self, args: &Value) -> Result<Value, String> {
@@ -79,8 +81,14 @@ impl crate::McpHandler {
     }
 
     /// Runs the task cleanup at most once per 24h, tracked by a stamp file.
-    /// Failures are logged and never change the triggering tool's result.
+    /// The stamp is read at most once per hour per process. Failures are
+    /// logged and never change the triggering tool's result.
     pub(crate) fn run_periodic_task_cleanup(&mut self) {
+        let now = Instant::now();
+        if self.next_cleanup_check.is_some_and(|next| now < next) {
+            return;
+        }
+        self.next_cleanup_check = Some(now + CLEANUP_CHECK_INTERVAL);
         let internal = self.store.root().join("internal");
         let stamp = fs::read_to_string(internal.join(TASK_CLEANUP_STAMP)).ok();
         if !mmu_core::record::rfc3339_stale(stamp.as_deref(), TASK_CLEANUP_INTERVAL_SECONDS) {

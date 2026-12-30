@@ -1,7 +1,7 @@
 //! `memory_initialize`, listing, index reads, record reads, stats and history.
 use crate::arguments::arg_str;
 use crate::SERVER_VERSION;
-use mmu_core::{regenerate_index, IndexFile};
+use mmu_core::{aggregate_index, IndexFile};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -22,7 +22,7 @@ impl crate::McpHandler {
         let namespace = arg_str(args, "namespace")?;
         self.check_namespace_not_reserved(&namespace)?;
         let mut index =
-            regenerate_index(&self.store, Path::new(&namespace)).map_err(|e| e.to_string())?;
+            aggregate_index(&self.store, Path::new(&namespace)).map_err(|e| e.to_string())?;
         if namespace.is_empty() {
             index
                 .entries
@@ -46,7 +46,7 @@ impl crate::McpHandler {
         self.check_namespace_not_reserved(&namespace)?;
         let dir = self
             .store
-            .resolve_dir(Path::new(&namespace))
+            .resolve_dir_for_read(Path::new(&namespace))
             .map_err(|e| e.to_string())?;
         let raw = std::fs::read_to_string(dir.join("INDEX"))
             .map_err(|_| format!("no INDEX at namespace '{namespace}'"))?;
@@ -79,10 +79,26 @@ impl crate::McpHandler {
             .and_then(Value::as_u64)
             .map(|n| n as u32);
 
-        let record = self
-            .store
-            .read_record_with_touch(Path::new(&path), "agent:mcp", expected_revision)
-            .map_err(|e| e.to_string())?;
+        let record = if metadata_only || summary_only {
+            let record = self
+                .store
+                .read_record(Path::new(&path))
+                .map_err(|e| e.to_string())?;
+            if let Some(expected) = expected_revision {
+                if record.revision != expected {
+                    let conflict = mmu_core::StoreError::RevisionConflict {
+                        expected,
+                        actual: record.revision,
+                    };
+                    return Err(conflict.to_string());
+                }
+            }
+            record
+        } else {
+            self.store
+                .read_record_with_touch(Path::new(&path), "agent:mcp", expected_revision)
+                .map_err(|e| e.to_string())?
+        };
 
         let mut base = json!({
             "path": record.path,
@@ -143,20 +159,9 @@ impl crate::McpHandler {
         let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
         self.check_namespace_not_reserved(namespace)?;
         let mut index =
-            regenerate_index(&self.store, Path::new(namespace)).map_err(|e| e.to_string())?;
+            aggregate_index(&self.store, Path::new(namespace)).map_err(|e| e.to_string())?;
 
         if namespace.is_empty() {
-            if let Ok(unit_index) = regenerate_index(&self.store, Path::new("unit")) {
-                index.recursive_memory_count = index
-                    .recursive_memory_count
-                    .saturating_sub(unit_index.recursive_memory_count);
-                index.recursive_bytes = index
-                    .recursive_bytes
-                    .saturating_sub(unit_index.recursive_bytes);
-                index.recursive_tokens = index
-                    .recursive_tokens
-                    .saturating_sub(unit_index.recursive_tokens);
-            }
             index
                 .entries
                 .retain(|e| !mmu_core::default_skip_top_level_dirs().contains(&e.name.as_str()));

@@ -1,5 +1,5 @@
 use crate::prompt_grammar::PromptCommand;
-use mmu_core::index::{regenerate_index, update_index_and_ancestors};
+use mmu_core::index::{aggregate_index, regenerate_index, update_index_and_ancestors};
 use mmu_core::path_policy::PathPolicy;
 use mmu_core::persistent::MemoryStore;
 use mmu_core::record::MemoryRecord;
@@ -228,7 +228,7 @@ fn search_response(store: &MemoryStore, query: &str) -> PromptResponse {
 pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptResponse {
     let generation = || store.search_generation().unwrap_or(u64::MAX);
     match cmd {
-        PromptCommand::List { namespace } => match regenerate_index(store, Path::new(namespace)) {
+        PromptCommand::List { namespace } => match aggregate_index(store, Path::new(namespace)) {
             Ok(index) => PromptResponse::Listing {
                 namespace: index.namespace,
                 entries: index
@@ -265,7 +265,7 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
             },
             Err(e) => PromptResponse::Error(e.to_string()),
         },
-        PromptCommand::Stats => match regenerate_index(store, Path::new("")) {
+        PromptCommand::Stats => match aggregate_index(store, Path::new("")) {
             Ok(index) => PromptResponse::StatsReport {
                 recursive_memory_count: index.recursive_memory_count,
                 recursive_bytes: index.recursive_bytes,

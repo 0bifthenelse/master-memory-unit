@@ -33,6 +33,8 @@ pub enum PathError {
     NonSingularFileName(String),
     #[error("path contains a control character")]
     ControlCharacter,
+    #[error("RESERVED_PATH: resolved path is inside the reserved 'unit' namespace")]
+    Reserved,
     #[error("resolved path escapes the confinement root")]
     Escape,
 }
@@ -243,11 +245,10 @@ pub fn validate_relative_path(rel: &Path, final_is_file: bool) -> Result<(), Pat
     Err(PathError::Traversal)
 }
 
-/// Confines `candidate` (already joined onto `root`) to live beneath `root`
-/// after canonicalization, rejecting symlink escapes. `root` must exist.
-pub fn confine_to_root(root: &Path, candidate: &Path) -> Result<PathBuf, PathError> {
-    let root_canon = std::fs::canonicalize(root).map_err(|_| PathError::Escape)?;
-
+/// Confines `candidate` (already joined onto the memory root) to live beneath
+/// `root_canon`, rejecting symlink escapes. `root_canon` must already be the
+/// canonical memory root; it is never resolved again here.
+pub fn confine_to_root(root_canon: &Path, candidate: &Path) -> Result<PathBuf, PathError> {
     let mut existing = candidate;
     let mut trailing: Vec<&std::ffi::OsStr> = Vec::new();
     let resolved_existing = loop {
@@ -258,13 +259,13 @@ pub fn confine_to_root(root: &Path, candidate: &Path) -> Result<PathBuf, PathErr
                 trailing.push(file_name);
                 match existing.parent() {
                     Some(p) if !p.as_os_str().is_empty() => existing = p,
-                    _ => break root_canon.clone(),
+                    _ => break root_canon.to_path_buf(),
                 }
             }
         }
     };
 
-    if !resolved_existing.starts_with(&root_canon) {
+    if !resolved_existing.starts_with(root_canon) {
         return Err(PathError::Escape);
     }
 
@@ -273,7 +274,7 @@ pub fn confine_to_root(root: &Path, candidate: &Path) -> Result<PathBuf, PathErr
         full.push(segment);
     }
 
-    if !full.starts_with(&root_canon) {
+    if !full.starts_with(root_canon) {
         return Err(PathError::Escape);
     }
 
@@ -470,9 +471,10 @@ mod tests {
     fn confinement_allows_path_inside_root() {
         let dir = std::env::temp_dir().join(format!("mmu_paths_test_{}", std::process::id()));
         std::fs::create_dir_all(dir.join("a")).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
         let candidate = dir.join("a").join("b.txt");
-        let resolved = confine_to_root(&dir, &candidate).unwrap();
-        assert!(resolved.starts_with(std::fs::canonicalize(&dir).unwrap()));
+        let resolved = confine_to_root(&root, &candidate).unwrap();
+        assert!(resolved.starts_with(&root));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -484,10 +486,11 @@ mod tests {
             std::env::temp_dir().join(format!("mmu_paths_outside_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        let root = std::fs::canonicalize(&dir).unwrap();
         let link = dir.join("escape");
         std::os::unix::fs::symlink(&outside, &link).unwrap();
         let candidate = link.join("SECRET");
-        let result = confine_to_root(&dir, &candidate);
+        let result = confine_to_root(&root, &candidate);
         assert_eq!(result, Err(PathError::Escape));
         std::fs::remove_dir_all(&dir).ok();
         std::fs::remove_dir_all(&outside).ok();

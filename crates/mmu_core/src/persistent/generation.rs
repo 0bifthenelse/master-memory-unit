@@ -4,7 +4,7 @@ use super::{serialized_hash, MemoryStore, StoreError};
 use crate::record::MemoryRecord;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,7 +58,6 @@ pub(super) struct SearchMutationToken<'a> {
 impl<'a> SearchMutationToken<'a> {
     pub(super) fn create(store: &'a MemoryStore, identity: &str) -> Result<Self, StoreError> {
         let dirty_dir = store.root.join("internal/search/dirty");
-        fs::create_dir_all(&dirty_dir)?;
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -69,8 +68,20 @@ impl<'a> SearchMutationToken<'a> {
             serialized_hash(identity)[..16].to_ascii_uppercase()
         );
         let path = dirty_dir.join(name);
-        let file = File::options().create_new(true).write(true).open(&path)?;
-        file.set_permissions(fs::Permissions::from_mode(FILE_MODE))?;
+        let create = || {
+            File::options()
+                .create_new(true)
+                .write(true)
+                .mode(FILE_MODE)
+                .open(&path)
+        };
+        let file = match create() {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir_all(&dirty_dir)?;
+                create()?
+            }
+            other => other?,
+        };
         file.sync_all()?;
         Ok(Self {
             store,

@@ -1,21 +1,25 @@
 use crate::activity::{ActivityEvent, ActivityEventType, OpIdGen};
 use crate::persistent::MemoryStore;
+use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 /// Best-effort Unix datagram bus that delivers successful MCP operation paths
-/// from the MCP server process to a running TUI process. The bus lives under
-/// `<memory_root>/internal/activity/TUI.SOCK` and is protected by
-/// `<memory_root>/internal/activity/TUI.LOCK` for single-TUI exclusivity.
+/// from the MCP server process to a running TUI process. The bus lives in
+/// `$XDG_RUNTIME_DIR/master-memory/<root hash>.sock` with its lock beside it;
+/// the runtime directory keeps the socket off network file systems, which
+/// refuse socket creation, and avoids a lookup in the memory root on each
+/// request. Without `XDG_RUNTIME_DIR` there is no bus: publishing does
+/// nothing and binding fails.
 ///
 /// Wire format: 4-byte magic `MMU1`, then either:
 ///   - kinds `1..=8` (single-shot / recently-accessed events, unchanged):
 ///     1-byte event kind + up to 4096 UTF-8 path bytes. The empty path
-///     represents root (`/master/memory`) activity.
+///     represents root activity.
 ///   - kind `0x15` (operation start): 1-byte event kind + 1-byte base kind
 ///     (one of `1..=8`) + 8-byte big-endian op id + up to 4096 UTF-8 path
 ///     bytes (may be empty).
@@ -24,9 +28,9 @@ use std::time::Instant;
 ///
 /// A missing or full socket is best-effort telemetry loss and MUST NOT change
 /// an MCP tool result.
-const ACTIVITY_DIR: &str = "internal/activity";
-const SOCK_NAME: &str = "TUI.SOCK";
-const LOCK_NAME: &str = "TUI.LOCK";
+const RUNTIME_SUBDIR: &str = "master-memory";
+const SOCKET_SUFFIX: &str = ".sock";
+const LOCK_SUFFIX: &str = ".lock";
 const MAGIC: &[u8; 4] = b"MMU1";
 const MAX_PATH_BYTES: usize = 4096;
 /// Header bytes preceding the path in the largest frame shape (Start:
@@ -97,16 +101,31 @@ fn validate_activity_path(path: &str) -> bool {
     true
 }
 
-fn activity_dir(store: &MemoryStore) -> PathBuf {
-    store.root().join(ACTIVITY_DIR)
+fn root_hash(canonical_root: &Path) -> String {
+    let digest = Sha256::digest(canonical_root.as_os_str().as_encoded_bytes());
+    digest
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-fn sock_path(store: &MemoryStore) -> PathBuf {
-    activity_dir(store).join(SOCK_NAME)
+fn runtime_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")?;
+    if dir.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(dir).join(RUNTIME_SUBDIR))
 }
 
-fn lock_path(store: &MemoryStore) -> PathBuf {
-    activity_dir(store).join(LOCK_NAME)
+fn socket_path_for_root(canonical_root: &Path) -> Option<PathBuf> {
+    Some(runtime_dir()?.join(format!("{}{SOCKET_SUFFIX}", root_hash(canonical_root))))
+}
+
+fn lock_path_for(sock: &Path) -> PathBuf {
+    let mut lock = sock.as_os_str().to_os_string();
+    lock.push(LOCK_SUFFIX);
+    PathBuf::from(lock)
 }
 
 // ── Publisher ──────────────────────────────────────────────────────────────
@@ -116,15 +135,24 @@ fn lock_path(store: &MemoryStore) -> PathBuf {
 /// returns the error rather than panicking or blocking the caller.
 #[derive(Debug, Clone)]
 pub struct ActivityPublisher {
-    sock: PathBuf,
+    sock: Option<PathBuf>,
 }
 
 impl ActivityPublisher {
-    /// Creates a publisher that will send to the standard socket under
-    /// the given store root. No socket is opened until the first `publish`.
+    /// Creates a publisher for the standard runtime socket of this memory
+    /// root. Without `XDG_RUNTIME_DIR` it does nothing. No socket is opened
+    /// until the first `publish`.
     pub fn new(store: &MemoryStore) -> Self {
         ActivityPublisher {
-            sock: sock_path(store),
+            sock: socket_path_for_root(store.canonical_root()),
+        }
+    }
+
+    /// Creates a publisher that sends to `sock`. Tests and callers that place
+    /// the socket themselves use this.
+    pub fn at(sock: impl AsRef<Path>) -> Self {
+        ActivityPublisher {
+            sock: Some(sock.as_ref().to_path_buf()),
         }
     }
 
@@ -132,7 +160,10 @@ impl ActivityPublisher {
     /// or an I/O error if the socket is absent, full, or otherwise unreachable.
     /// The caller should always ignore the error unless debugging.
     pub fn publish(&self, event_type: ActivityEventType, path: &str) -> io::Result<()> {
-        if !self.sock.exists() {
+        let Some(sock_path) = self.sock.as_deref() else {
+            return Ok(());
+        };
+        if !sock_path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "TUI activity socket does not exist",
@@ -158,7 +189,7 @@ impl ActivityPublisher {
         buf.extend_from_slice(path_bytes);
 
         let sock = UnixDatagram::unbound()?;
-        sock.send_to(&buf, &self.sock)?;
+        sock.send_to(&buf, sock_path)?;
         Ok(())
     }
 
@@ -171,7 +202,10 @@ impl ActivityPublisher {
         event_type: ActivityEventType,
         path: &str,
     ) -> io::Result<()> {
-        if !self.sock.exists() {
+        let Some(sock_path) = self.sock.as_deref() else {
+            return Ok(());
+        };
+        if !sock_path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "TUI activity socket does not exist",
@@ -199,7 +233,7 @@ impl ActivityPublisher {
         buf.extend_from_slice(path_bytes);
 
         let sock = UnixDatagram::unbound()?;
-        sock.send_to(&buf, &self.sock)?;
+        sock.send_to(&buf, sock_path)?;
         Ok(())
     }
 
@@ -208,7 +242,10 @@ impl ActivityPublisher {
     /// defense-in-depth, but is not part of the wire payload — only `op_id`
     /// is sent, since completion never needs a namespace.
     pub fn publish_complete(&self, op_id: u64, path: &str) -> io::Result<()> {
-        if !self.sock.exists() {
+        let Some(sock_path) = self.sock.as_deref() else {
+            return Ok(());
+        };
+        if !sock_path.exists() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "TUI activity socket does not exist",
@@ -227,7 +264,7 @@ impl ActivityPublisher {
         buf.extend_from_slice(&op_id.to_be_bytes());
 
         let sock = UnixDatagram::unbound()?;
-        sock.send_to(&buf, &self.sock)?;
+        sock.send_to(&buf, sock_path)?;
         Ok(())
     }
 }
@@ -295,9 +332,10 @@ impl<'a> Drop for ActivityScope<'a> {
 // ── Subscriber ─────────────────────────────────────────────────────────────
 
 /// Receives activity events published by the MCP server. Created by calling
-/// `bind` with a `MemoryStore` reference. Only one subscriber may be active
-/// per memory root at a time; a second bind attempt fails with `AlreadyExists`
-/// unless the lock-holding PID is stale.
+/// `bind` with a `MemoryStore` reference, or `bind_at` with an explicit
+/// socket path. Only one subscriber may be active per memory root at a time;
+/// a second bind attempt fails with `AlreadyExists` unless the lock-holding
+/// PID is stale.
 #[derive(Debug)]
 pub struct ActivitySubscriber {
     sock: UnixDatagram,
@@ -307,74 +345,66 @@ pub struct ActivitySubscriber {
     buf: Vec<u8>,
 }
 
+fn create_lock_file(lock_path: &Path) -> io::Result<()> {
+    let lock_file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(lock_path)?;
+    writeln!(&lock_file, "{}", std::process::id())?;
+    lock_file.sync_all()
+}
+
 impl ActivitySubscriber {
-    /// Binds the activity subscriber socket for the given store root.
+    /// Binds the activity subscriber socket for the standard runtime socket
+    /// of this store. Returns `NotFound` when `XDG_RUNTIME_DIR` is not set.
+    pub fn bind(store: &MemoryStore) -> io::Result<Self> {
+        let sock = socket_path_for_root(store.canonical_root())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "XDG_RUNTIME_DIR is not set"))?;
+        Self::bind_at(sock)
+    }
+
+    /// Binds the activity subscriber socket at `sock_path`, with its lock
+    /// file beside it.
     ///
-    /// Creates `internal/activity` with mode `0700`, acquires `TUI.LOCK`
-    /// atomically and writes the current PID, then binds `TUI.SOCK` with
+    /// Creates the parent directory with mode `0700`, acquires the lock
+    /// atomically and writes the current PID, then binds the socket with
     /// mode `0600` and sets it to non-blocking.
     ///
     /// Returns `AlreadyExists` if another live TUI holds the lock; if the
     /// lock holder's PID is dead, removes stale artifacts and retries once.
-    pub fn bind(store: &MemoryStore) -> io::Result<Self> {
-        let dir = activity_dir(store);
-        let lp = lock_path(store);
-        let sp = sock_path(store);
+    pub fn bind_at(sock_path: impl AsRef<Path>) -> io::Result<Self> {
+        let sp = sock_path.as_ref().to_path_buf();
+        let lp = lock_path_for(&sp);
+        let dir = sp.parent().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "activity socket has no directory",
+            )
+        })?;
+        fs::create_dir_all(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
 
-        // Create directory
-        fs::create_dir_all(&dir)?;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-
-        // Try to acquire the lock atomically
-        let lock_result = OpenOptions::new().write(true).create_new(true).open(&lp);
-
-        match lock_result {
-            Ok(lock_file) => {
-                // Write our PID
-                let pid = std::process::id();
-                writeln!(&lock_file, "{pid}")?;
-                lock_file.sync_all()?;
-                fs::set_permissions(&lp, fs::Permissions::from_mode(0o600))?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                // Stale lock check
-                if let Ok(pid_str) = fs::read_to_string(&lp) {
-                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                        let proc_path = format!("/proc/{pid}");
-                        if !Path::new(&proc_path).exists() {
-                            // Stale PID; clean up and retry once
-                            let _ = fs::remove_file(&sp);
-                            let _ = fs::remove_file(&lp);
-                            // Retry once
-                            let lock_file =
-                                OpenOptions::new().write(true).create_new(true).open(&lp)?;
-                            let my_pid = std::process::id();
-                            writeln!(&lock_file, "{my_pid}")?;
-                            lock_file.sync_all()?;
-                            fs::set_permissions(&lp, fs::Permissions::from_mode(0o600))?;
-                        } else {
-                            return Err(io::Error::new(
-                                io::ErrorKind::AlreadyExists,
-                                "another TUI is already running on this memory root",
-                            ));
-                        }
-                    } else {
-                        // Malformed lock; remove and retry once
-                        let _ = fs::remove_file(&sp);
-                        let _ = fs::remove_file(&lp);
-                        return Self::bind(store);
-                    }
-                } else {
-                    // Unreadable lock; remove and retry once
-                    let _ = fs::remove_file(&sp);
-                    let _ = fs::remove_file(&lp);
-                    return Self::bind(store);
+        match create_lock_file(&lp) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                let stale = fs::read_to_string(&lp)
+                    .ok()
+                    .and_then(|pid| pid.trim().parse::<u32>().ok())
+                    .is_none_or(|pid| !Path::new(&format!("/proc/{pid}")).exists());
+                if !stale {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AlreadyExists,
+                        "another TUI is already running on this memory root",
+                    ));
                 }
+                let _ = fs::remove_file(&sp);
+                let _ = fs::remove_file(&lp);
+                create_lock_file(&lp)?;
             }
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         }
 
-        // Clean up stale socket if any, then bind
         let _ = fs::remove_file(&sp);
         let sock = UnixDatagram::bind(&sp)?;
         sock.set_nonblocking(true)?;

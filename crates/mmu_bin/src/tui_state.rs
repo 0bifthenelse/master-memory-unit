@@ -1,4 +1,4 @@
-use mmu_core::index::regenerate_index;
+use mmu_core::index::aggregate_index;
 use mmu_core::persistent::MemoryStore;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -35,7 +35,7 @@ pub struct TreeEntry {
 
 /// Pure, terminal-independent navigation state for the MEMORY_UNIT TUI's
 /// namespace tree. Directories are lazily expanded: their children are only
-/// loaded (via `regenerate_index`) the moment the operator expands them, so
+/// loaded (via `aggregate_index`) the moment the operator expands them, so
 /// opening the tree never triggers a full recursive scan.
 ///
 /// `entries` is the canonical lazily expanded DFS preorder and always contains
@@ -68,7 +68,7 @@ fn join_path(parent: &str, name: &str) -> String {
 }
 
 fn load_children(store: &MemoryStore, namespace: &str, depth: usize) -> Vec<TreeEntry> {
-    let index = match regenerate_index(store, Path::new(namespace)) {
+    let index = match aggregate_index(store, Path::new(namespace)) {
         Ok(index) => index,
         Err(_) => return Vec::new(),
     };
@@ -96,11 +96,11 @@ fn load_children(store: &MemoryStore, namespace: &str, depth: usize) -> Vec<Tree
         .collect()
 }
 
-/// Recursively materialize every child reachable from `regenerate_index` in DFS preorder.
+/// Recursively materialize every child reachable from `aggregate_index` in DFS preorder.
 /// Returns entries for all nested namespaces and memory records under `namespace`.
-/// Stops only when an index cannot be regenerated (matching `load_children` behavior).
+/// Stops only when an index cannot be aggregated (matching `load_children` behavior).
 fn load_children_recursive(store: &MemoryStore, namespace: &str, depth: usize) -> Vec<TreeEntry> {
-    let index = match regenerate_index(store, Path::new(namespace)) {
+    let index = match aggregate_index(store, Path::new(namespace)) {
         Ok(index) => index,
         Err(_) => return Vec::new(),
     };

@@ -141,6 +141,43 @@ fn apply_task_update(record: &mut MemoryRecord, task: TaskUpdate) -> Result<(), 
 
 pub const TRASH_NAMESPACE: &str = "trash";
 
+fn parse_read_record(
+    full: &Path,
+    relative: &str,
+    expected_revision: Option<u32>,
+) -> Result<MemoryRecord, StoreError> {
+    let raw = fs::read_to_string(full)?;
+    let record = MemoryRecord::parse(&raw)?;
+    if let Some(expected) = expected_revision {
+        if record.revision != expected {
+            return Err(StoreError::RevisionConflict {
+                expected,
+                actual: record.revision,
+            });
+        }
+    }
+    if record.path != relative {
+        return Err(StoreError::SnapshotPathMismatch {
+            path: relative.to_string(),
+            declared: record.path,
+        });
+    }
+    validate_record_fields(&record.path, &record.summary, &record.content).map_err(Box::new)?;
+    Ok(record)
+}
+
+fn read_within_interval(record: &MemoryRecord) -> bool {
+    record
+        .last_read
+        .as_deref()
+        .and_then(|raw| {
+            time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339).ok()
+        })
+        .is_some_and(|at| {
+            (time::OffsetDateTime::now_utc() - at).whole_seconds() < READ_TOUCH_INTERVAL_SECONDS
+        })
+}
+
 fn serialized_hash(serialized: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(serialized.as_bytes());
@@ -153,6 +190,8 @@ fn serialized_hash(serialized: &str) -> String {
 
 pub struct MemoryStore {
     root: PathBuf,
+    canonical_root: PathBuf,
+    unit_root: PathBuf,
 }
 
 impl MemoryStore {
@@ -160,50 +199,83 @@ impl MemoryStore {
         let root = root.into();
         fs::create_dir_all(&root)?;
         let _ = fs::set_permissions(&root, fs::Permissions::from_mode(DIR_MODE));
-        Ok(MemoryStore { root })
+        let canonical_root = fs::canonicalize(&root)?;
+        let unit_root = canonical_root.join("unit");
+        Ok(MemoryStore {
+            root,
+            canonical_root,
+            unit_root,
+        })
     }
 
     pub fn root(&self) -> &Path {
         &self.root
     }
 
+    /// Canonical path of the memory root, resolved once at open time.
+    pub fn canonical_root(&self) -> &Path {
+        &self.canonical_root
+    }
+
+    fn confine(&self, candidate: &Path) -> Result<PathBuf, StoreError> {
+        let full = confine_to_root(&self.canonical_root, candidate)?;
+        if full.starts_with(self.unit_root.as_path()) {
+            return Err(StoreError::Path(PathError::Reserved));
+        }
+        Ok(full)
+    }
+
     fn confined_record_path(&self, rel: &Path) -> Result<PathBuf, StoreError> {
         validate_relative_path(rel, true)?;
         let candidate = self.root.join(rel);
+        let full = self.confine(&candidate)?;
         if let Some(parent) = candidate.parent() {
             fs::create_dir_all(parent)?;
             enforce_dir_permissions(&self.root, parent);
         }
-        Ok(confine_to_root(&self.root, &candidate)?)
+        Ok(full)
     }
 
     /// Validates and confines a record path for reading without creating
     /// directories or changing permissions.
     fn record_path_for_read(&self, rel: &Path) -> Result<PathBuf, StoreError> {
         validate_relative_path(rel, true)?;
-        Ok(confine_to_root(&self.root, &self.root.join(rel))?)
+        self.confine(&self.root.join(rel))
     }
 
     fn confined_legacy_record_path(&self, rel: &Path) -> Result<PathBuf, StoreError> {
         canonicalize_memory_path(rel, true)?;
         let candidate = self.root.join(rel);
+        let full = self.confine(&candidate)?;
         if let Some(parent) = candidate.parent() {
             fs::create_dir_all(parent)?;
             enforce_dir_permissions(&self.root, parent);
         }
-        Ok(confine_to_root(&self.root, &candidate)?)
+        Ok(full)
     }
 
-    /// Confines a directory-namespace path (may be empty for the store root).
+    /// Confines a directory-namespace path (may be empty for the store root)
+    /// without creating it or changing permissions.
+    pub fn resolve_dir_for_read(&self, rel: &Path) -> Result<PathBuf, StoreError> {
+        if rel.as_os_str().is_empty() {
+            return Ok(self.root.clone());
+        }
+        validate_relative_path(rel, false)?;
+        self.confine(&self.root.join(rel))
+    }
+
+    /// Confines a directory-namespace path (may be empty for the store root),
+    /// creating the directory when it is missing.
     pub fn resolve_dir(&self, rel: &Path) -> Result<PathBuf, StoreError> {
         if rel.as_os_str().is_empty() {
             return Ok(self.root.clone());
         }
         validate_relative_path(rel, false)?;
         let candidate = self.root.join(rel);
+        let full = self.confine(&candidate)?;
         fs::create_dir_all(&candidate)?;
         enforce_dir_permissions(&self.root, &candidate);
-        Ok(confine_to_root(&self.root, &candidate)?)
+        Ok(full)
     }
 
     pub fn read_record(&self, rel: &Path) -> Result<MemoryRecord, StoreError> {
@@ -215,18 +287,19 @@ impl MemoryStore {
         Ok(MemoryRecord::parse(&raw)?)
     }
 
-    /// Reads a record and durably updates only its read receipt.
+    /// Reads a record and, when its read receipt is missing or stale,
+    /// durably updates only that receipt.
     ///
-    /// The record is parsed exactly once while holding its per-record lock,
-    /// then rewritten through the same metadata-checked atomic replacement
-    /// used by normal writes. The read receipt does not alter the search
-    /// projection, so this path deliberately never creates a search mutation
-    /// token or advances the search generation. It is also intentionally not
-    /// fsynced: last_read/last_read_by is best-effort telemetry, and forcing
-    /// durable disk sync on every read call would make plain reads pay the
-    /// same physical write cost as content mutations. Losing the very last
-    /// touch update to a crash is acceptable; the record content and
-    /// revision, both written durably elsewhere, are unaffected.
+    /// The record is read and parsed without a lock: replacement by rename
+    /// always yields one whole version. Only when `LAST_READ` is absent or
+    /// older than one hour does the call take the per-record lock, read again
+    /// under it, and rewrite the record through the metadata-checked atomic
+    /// replacement used by normal writes. When another writer holds the lock,
+    /// the unlocked read is returned unchanged. The read receipt does not
+    /// alter the search projection, so this path never creates a search
+    /// mutation token or advances the search generation. It is intentionally
+    /// not fsynced: losing the very last touch update to a crash is
+    /// acceptable because the record content and revision are unaffected.
     pub fn read_record_with_touch(
         &self,
         rel: &Path,
@@ -234,40 +307,21 @@ impl MemoryStore {
         expected_revision: Option<u32>,
     ) -> Result<MemoryRecord, StoreError> {
         let relative = rel.to_string_lossy().to_string();
-        let _guard = RecordLock::acquire(self, &relative)?;
         let full = self.record_path_for_read(rel)?;
         if !full.is_file() {
             return Err(StoreError::NotFound(relative));
         }
-
-        let raw = fs::read_to_string(&full)?;
-        let mut record = MemoryRecord::parse(&raw)?;
-        if let Some(expected) = expected_revision {
-            if record.revision != expected {
-                return Err(StoreError::RevisionConflict {
-                    expected,
-                    actual: record.revision,
-                });
-            }
+        let record = parse_read_record(&full, &relative, expected_revision)?;
+        if read_within_interval(&record) {
+            return Ok(record);
         }
-        if record.path != relative {
-            return Err(StoreError::SnapshotPathMismatch {
-                path: relative,
-                declared: record.path,
-            });
-        }
-        validate_record_fields(&record.path, &record.summary, &record.content).map_err(Box::new)?;
-        let recently_read = record
-            .last_read
-            .as_deref()
-            .and_then(|raw| {
-                time::OffsetDateTime::parse(raw, &time::format_description::well_known::Rfc3339)
-                    .ok()
-            })
-            .is_some_and(|at| {
-                (time::OffsetDateTime::now_utc() - at).whole_seconds() < READ_TOUCH_INTERVAL_SECONDS
-            });
-        if recently_read {
+        let _guard = match RecordLock::acquire(self, &relative) {
+            Ok(guard) => guard,
+            Err(StoreError::Locked(_)) => return Ok(record),
+            Err(error) => return Err(error),
+        };
+        let mut record = parse_read_record(&full, &relative, expected_revision)?;
+        if read_within_interval(&record) {
             return Ok(record);
         }
         let metadata = FileMetadata::from_metadata(&fs::symlink_metadata(&full)?);

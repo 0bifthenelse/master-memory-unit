@@ -1,5 +1,5 @@
 //! Read, initialize, stats and history tests.
-use super::temp_handler;
+use super::{call_payload, temp_handler};
 use crate::last_read::LastReadTracker;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -73,7 +73,7 @@ fn memory_read_uppercases_tags_without_mutating_storage() {
     std::fs::remove_dir_all(&dir).ok();
 }
 #[test]
-fn every_read_mode_persists_last_read_without_revision_bump() {
+fn only_content_read_persists_last_read_without_revision_bump() {
     let (mut handler, dir) = temp_handler();
     let path = "a/RECORD";
     let write_call = json!({
@@ -90,7 +90,6 @@ fn every_read_mode_persists_last_read_without_revision_bump() {
     for mode in [
         json!({"metadata_only": true}),
         json!({"summary_only": true}),
-        json!({}),
     ] {
         let mut arguments = mode.as_object().cloned().unwrap();
         arguments.insert("path".to_string(), json!(path));
@@ -102,15 +101,28 @@ fn every_read_mode_persists_last_read_without_revision_bump() {
         assert_eq!(result["isError"], false);
         let text = result["content"][0]["text"].as_str().unwrap();
         let parsed: Value = serde_json::from_str(text).unwrap();
-        assert!(parsed["last_read"].as_str().is_some());
-        assert_eq!(parsed["last_read_by"], "agent:mcp");
+        assert!(parsed["last_read"].is_null());
+        assert_eq!(parsed["last_read_by"], "NONE");
         assert_eq!(parsed["revision"], 1);
 
         let stored = handler.store.read_record(Path::new(path)).unwrap();
-        assert!(stored.last_read.is_some());
-        assert_eq!(stored.last_read_by, "agent:mcp");
+        assert!(stored.last_read.is_none());
         assert_eq!(stored.revision, 1);
     }
+
+    let content_call = json!({"name": "memory_read", "arguments": {"path": path}});
+    let result = handler.handle_request("tools/call", &content_call).unwrap();
+    assert_eq!(result["isError"], false);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert!(parsed["last_read"].is_string());
+    assert_eq!(parsed["last_read_by"], "agent:mcp");
+    assert_eq!(parsed["revision"], 1);
+
+    let stored = handler.store.read_record(Path::new(path)).unwrap();
+    assert!(stored.last_read.is_some());
+    assert_eq!(stored.last_read_by, "agent:mcp");
+    assert_eq!(stored.revision, 1);
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -208,6 +220,66 @@ fn history_returns_empty_entries_not_fabricated_data() {
     assert_eq!(parsed["entries"].as_array().unwrap().len(), 0);
     std::fs::remove_dir_all(&dir).ok();
 }
+fn store_entries(root: &Path) -> Vec<(String, bool, u64, std::time::SystemTime)> {
+    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, bool, u64, std::time::SystemTime)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let metadata = entry.metadata().unwrap();
+            let path = entry.path();
+            let relative = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .to_string();
+            let is_dir = metadata.is_dir();
+            out.push((
+                relative,
+                is_dir,
+                if is_dir { 0 } else { metadata.len() },
+                metadata.modified().unwrap(),
+            ));
+            if is_dir {
+                walk(&path, root, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, &mut out);
+    out
+}
+
+#[test]
+fn read_only_tools_leave_files_unchanged_and_create_no_unit_directory() {
+    let (mut handler, dir) = temp_handler();
+    call_payload(
+        &mut handler,
+        "memory_write",
+        json!({"path": "a/RECORD", "summary": "S", "content": "C", "agent": "agent:test"}),
+    );
+    let before = store_entries(&dir);
+    for (name, arguments) in [
+        ("memory_list", json!({"namespace": ""})),
+        ("memory_get_index", json!({"namespace": "a"})),
+        ("memory_stats", json!({})),
+        (
+            "memory_read",
+            json!({"path": "a/RECORD", "metadata_only": true}),
+        ),
+    ] {
+        let result = handler
+            .handle_request("tools/call", &json!({"name": name, "arguments": arguments}))
+            .unwrap();
+        assert_eq!(result["isError"], false, "{name}: {result}");
+    }
+    assert_eq!(store_entries(&dir), before);
+    assert!(!dir.join("unit").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn history_reflects_a_real_update_via_the_journal() {
     let (mut handler, dir) = temp_handler();

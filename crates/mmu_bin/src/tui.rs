@@ -5,7 +5,7 @@ use crate::tui::topology::Side;
 use crate::tui_state::TuiState;
 use crate::watcher::{MemoryWatcher, WatcherReducer};
 use mmu_core::activity_bus::ActivitySubscriber;
-use mmu_core::index::regenerate_index;
+use mmu_core::index::aggregate_index;
 use mmu_core::path_policy::PathPolicy;
 use mmu_core::persistent::MemoryStore;
 use mmu_core::{ActivityEvent, ActivityEventType};
@@ -122,32 +122,16 @@ impl TuiApp {
 
     /// Compute total indexed memories excluding the reserved unit directory.
     fn compute_total_memories(store: &MemoryStore, _policy: &PathPolicy) -> u64 {
-        if let Ok(index) = regenerate_index(store, Path::new("")) {
-            let mut count = index.recursive_memory_count;
-            if store.root().join("unit").join("INDEX").exists() {
-                if let Ok(unit_index) = regenerate_index(store, Path::new("unit")) {
-                    count = count.saturating_sub(unit_index.recursive_memory_count);
-                }
-            }
-            count
-        } else {
-            0
-        }
+        aggregate_index(store, Path::new(""))
+            .map(|index| index.recursive_memory_count)
+            .unwrap_or(0)
     }
 
     /// Compute total content bytes excluding the reserved unit directory.
     fn compute_total_bytes(store: &MemoryStore, _policy: &PathPolicy) -> u64 {
-        if let Ok(index) = regenerate_index(store, Path::new("")) {
-            let mut bytes = index.recursive_bytes;
-            if store.root().join("unit").join("INDEX").exists() {
-                if let Ok(unit_index) = regenerate_index(store, Path::new("unit")) {
-                    bytes = bytes.saturating_sub(unit_index.recursive_bytes);
-                }
-            }
-            bytes
-        } else {
-            0
-        }
+        aggregate_index(store, Path::new(""))
+            .map(|index| index.recursive_bytes)
+            .unwrap_or(0)
     }
 
     /// Process pending activity events from the subscriber bus as a batch.

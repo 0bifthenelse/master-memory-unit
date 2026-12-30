@@ -11,7 +11,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_list",
-                "description": "List direct children of a namespace, regenerating and returning its INDEX aggregate. The reserved unit namespace is never listed.",
+                "description": "List direct children of a namespace and return its INDEX aggregate without writing it. The reserved unit namespace is never listed.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -22,7 +22,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_get_index",
-                "description": "Read a namespace's current INDEX aggregate without regenerating it.",
+                "description": "Read a namespace's stored INDEX aggregate without computing it again.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

@@ -23,6 +23,7 @@ use serde_json::{json, Value};
 use std::env;
 use std::io;
 use std::path::PathBuf;
+use std::time::Instant;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-memory-unit";
@@ -35,6 +36,7 @@ pub struct McpHandler {
     op_gen: OpIdGen,
     last_read: LastReadTracker,
     search: SearchCache,
+    next_cleanup_check: Option<Instant>,
 }
 impl McpHandler {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, mmu_core::StoreError> {
@@ -49,6 +51,7 @@ impl McpHandler {
             op_gen: OpIdGen::new(),
             last_read: LastReadTracker::default(),
             search: SearchCache::default(),
+            next_cleanup_check: None,
         })
     }
 

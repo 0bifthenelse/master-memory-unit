@@ -16,8 +16,8 @@ pub use activity::{ActivityEvent, ActivityEventType, OpIdGen};
 pub use activity_bus::{ActivityPublisher, ActivityScope, ActivitySubscriber, ActivityWireEvent};
 pub use context::{build_context_pack, compute_cache_key, ContextChunk, ContextPack};
 pub use index::{
-    regenerate_index, update_index_and_ancestors, update_index_for_record, EntryKind, IndexEntry,
-    IndexFile,
+    aggregate_index, regenerate_index, update_index_and_ancestors, update_index_for_record,
+    EntryKind, IndexEntry, IndexFile,
 };
 pub use leak_audit::{default_risk_dirs, scan_default_risk_dirs, scan_for_leaks, LeakHit};
 pub use path_policy::{

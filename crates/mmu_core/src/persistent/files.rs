@@ -31,7 +31,7 @@ pub(super) fn enforce_dir_permissions(root: &Path, dir: &Path) {
     let mut current = dir.to_path_buf();
     loop {
         if let Ok(metadata) = fs::metadata(&current) {
-            if metadata.is_dir() {
+            if metadata.is_dir() && metadata.permissions().mode() & 0o777 != DIR_MODE {
                 let _ = fs::set_permissions(&current, fs::Permissions::from_mode(DIR_MODE));
             }
         }

@@ -3,53 +3,40 @@ use crate::McpHandler;
 use mmu_core::resolve_input_path;
 use serde_json::{json, Value};
 
+/// Returns the refusal message when `path` starts with the reserved `unit`
+/// namespace, ignoring leading and repeated slashes and `.` segments.
+/// Directory components are compared without ASCII case, while a single
+/// component must be the lowercase directory name so a root record named
+/// `UNIT` remains a memory record.
+pub(crate) fn reserved_path_refusal(path: &str) -> Option<String> {
+    let mut segments = path
+        .trim_matches('/')
+        .split('/')
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    let first = segments.next()?;
+    let reserved = if segments.next().is_some() {
+        first.eq_ignore_ascii_case("unit")
+    } else {
+        first == "unit"
+    };
+    reserved.then(|| {
+        format!(
+            "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace.",
+            path
+        )
+    })
+}
+
 impl McpHandler {
     /// Rejects paths that target the reserved `unit` namespace or any path
-    /// beneath it. Uses string-based comparison so it works for paths that
-    /// may not yet exist on disk (e.g., new write targets).
+    /// beneath it.
     pub(crate) fn check_not_reserved(&self, path: &str) -> Result<(), String> {
-        let normalized = path.trim_matches('/');
-        if normalized == "unit" || normalized.starts_with("unit/") {
-            return Err(format!(
-                "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace.",
-                path
-            ));
-        }
-        // Also check via canonical policy for already-existing paths
-        let full_path = self.store.root().join(path);
-        if full_path.exists() {
-            if let Err(e) = self.policy.check_memory_path(&full_path) {
-                return Err(format!(
-                    "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace. {}",
-                    path, e
-                ));
-            }
-        }
-        Ok(())
+        reserved_path_refusal(path).map_or(Ok(()), Err)
     }
 
-    /// Rejects namespaces that target the reserved directory. Uses string
-    /// comparison for nonexistent paths.
+    /// Rejects namespaces that target the reserved directory.
     pub(crate) fn check_namespace_not_reserved(&self, namespace: &str) -> Result<(), String> {
-        let normalized = namespace.trim_matches('/');
-        if normalized == "unit" || normalized.starts_with("unit/") {
-            return Err(format!(
-                "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace.",
-                namespace
-            ));
-        }
-        if !normalized.is_empty() {
-            let full_path = self.store.root().join(normalized);
-            if full_path.exists() {
-                if let Err(e) = self.policy.check_memory_path(&full_path) {
-                    return Err(format!(
-                        "RESERVED_PATH: path '{}' targets the reserved 'unit' namespace. {}",
-                        namespace, e
-                    ));
-                }
-            }
-        }
-        Ok(())
+        self.check_not_reserved(namespace)
     }
 }
 

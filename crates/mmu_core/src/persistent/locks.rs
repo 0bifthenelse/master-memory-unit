@@ -1,7 +1,7 @@
 use crate::persistent::{MemoryStore, StoreError};
 use crate::record::content_hash;
 use std::fs::{self, File};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::PathBuf;
 
 pub const LOCKS_NAMESPACE: &str = "internal/locks";
@@ -32,21 +32,23 @@ impl RecordLock {
     /// five minutes old is treated as abandoned and recovered once.
     pub fn acquire(store: &MemoryStore, rel: &str) -> Result<Self, StoreError> {
         let locks_dir = store.root().join("internal").join("locks");
-        fs::create_dir_all(&locks_dir)?;
-        let _ = fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o700));
         let lock_path = locks_dir.join(lock_file_name(rel));
 
         let create = || {
             File::options()
                 .create_new(true)
                 .write(true)
+                .mode(0o600)
                 .open(&lock_path)
         };
-        match create() {
-            Ok(file) => {
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-                Ok(RecordLock { path: lock_path })
-            }
+        let mut attempt = create();
+        if matches!(&attempt, Err(error) if error.kind() == std::io::ErrorKind::NotFound) {
+            fs::create_dir_all(&locks_dir)?;
+            let _ = fs::set_permissions(&locks_dir, fs::Permissions::from_mode(0o700));
+            attempt = create();
+        }
+        match attempt {
+            Ok(_file) => Ok(RecordLock { path: lock_path }),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 let stale = fs::metadata(&lock_path)
                     .and_then(|metadata| metadata.modified())
@@ -57,15 +59,15 @@ impl RecordLock {
                     return Err(StoreError::Locked(rel.to_string()));
                 }
                 fs::remove_file(&lock_path)?;
-                let file = create().map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::AlreadyExists {
-                        StoreError::Locked(rel.to_string())
-                    } else {
-                        StoreError::Io(error)
-                    }
-                })?;
-                let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
-                Ok(RecordLock { path: lock_path })
+                create()
+                    .map(|_file| RecordLock { path: lock_path })
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::AlreadyExists {
+                            StoreError::Locked(rel.to_string())
+                        } else {
+                            StoreError::Io(error)
+                        }
+                    })
             }
             Err(e) => Err(StoreError::Io(e)),
         }
