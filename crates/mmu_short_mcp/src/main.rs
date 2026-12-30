@@ -1,5 +1,5 @@
 use mmu_core::{
-    ActivityEventType, ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, SearchCache,
+    ActivityEventType, ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, ServerSettings,
     ShortMemoryClient,
 };
 use serde_json::{json, Value};
@@ -8,6 +8,7 @@ use std::io::{self, BufRead, Write};
 mod entries;
 mod locking;
 mod promoting;
+mod text_layouts;
 mod tool_defs;
 
 #[cfg(test)]
@@ -22,7 +23,7 @@ pub struct ShortMcpHandler {
     store: MemoryStore,
     publisher: ActivityPublisher,
     op_gen: OpIdGen,
-    search: SearchCache,
+    settings: ServerSettings,
 }
 
 impl ShortMcpHandler {
@@ -35,7 +36,7 @@ impl ShortMcpHandler {
             store,
             publisher,
             op_gen: OpIdGen::new(),
-            search: SearchCache::default(),
+            settings: ServerSettings::default(),
         })
     }
 }
@@ -48,7 +49,9 @@ impl ShortMcpHandler {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
             })),
-            "tools/list" => Ok(json!({"tools": tool_defs::tool_defs()})),
+            "tools/list" => Ok(self
+                .settings
+                .list_tools(tool_defs::tool_defs(), tool_defs::MAINTENANCE_TOOLS)),
             "tools/call" => self.handle_tool_call(params),
             _ => Err((-32601, format!("method not found: {method}"))),
         }
@@ -102,21 +105,14 @@ impl ShortMcpHandler {
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
 
-        match result {
-            Ok(payload) => {
-                for (event_type, path) in short_activity_for_success(name, args, &payload) {
-                    let _ = self.publisher.publish(event_type, &path);
-                }
-                Ok(json!({
-                    "content": [{"type": "text", "text": payload.to_string()}],
-                    "isError": false
-                }))
+        if let Ok(payload) = &result {
+            for (event_type, path) in short_activity_for_success(name, args, payload) {
+                let _ = self.publisher.publish(event_type, &path);
             }
-            Err(message) => Ok(json!({
-                "content": [{"type": "text", "text": message}],
-                "isError": true
-            })),
         }
+        Ok(self
+            .settings
+            .answer_tool(text_layouts::LAYOUTS, name, &result))
     }
 }
 
@@ -169,6 +165,7 @@ fn run_main_with_io(
     memory_root: impl Into<std::path::PathBuf>,
 ) -> io::Result<()> {
     let mut handler = ShortMcpHandler::new(addr, memory_root).map_err(io::Error::other)?;
+    handler.settings = ServerSettings::from_env();
     mmu_core::rpc::serve_stdio(input, output, &mut |method, params| {
         handler.handle_request(method, params)
     })

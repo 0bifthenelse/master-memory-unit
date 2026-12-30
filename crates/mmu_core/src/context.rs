@@ -9,7 +9,7 @@ const PARTIAL_BYTES: usize = 300;
 /// Below this size, an excerpt says too little for its cost.
 const MIN_EXCERPT_BYTES: usize = 80;
 /// Hits with a smaller share of the best score are mostly noise.
-const MIN_SCORE_SHARE: f32 = 0.4;
+pub(crate) const MIN_SCORE_SHARE: f32 = 0.4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContextChunk<'a> {

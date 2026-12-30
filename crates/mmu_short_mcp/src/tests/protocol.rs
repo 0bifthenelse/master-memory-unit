@@ -42,11 +42,14 @@ fn tools_list_includes_expected_tool_names() {
 fn newline_delimited_jsonrpc_framing_round_trips() {
     let (mut handler, _server, _memory_root) = temp_handler();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
-    let response = mmu_core::rpc::answer_line(&request.to_string(), &mut |method, params| {
-        handler.handle_request(method, params)
-    })
+    let mut response = Vec::new();
+    mmu_core::rpc::answer_line(
+        &request.to_string(),
+        &mut response,
+        &mut |method, params| handler.handle_request(method, params),
+    )
     .unwrap();
-    let parsed: Value = serde_json::from_str(&response).unwrap();
+    let parsed: Value = serde_json::from_slice(&response).unwrap();
     assert_eq!(parsed["id"], 1);
     assert_eq!(parsed["result"]["serverInfo"]["name"], SERVER_NAME);
 }

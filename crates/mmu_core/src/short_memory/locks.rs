@@ -10,6 +10,15 @@ pub struct LockState {
     pub expires_in_seconds: i64,
 }
 
+/// A reservation as another agent sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLock {
+    pub resource: String,
+    pub holder: String,
+    pub note: String,
+    pub expires_in_seconds: i64,
+}
+
 const LOCK_SCRIPT: &str = r#"local v = redis.call('GET', KEYS[1])
 if not v or string.sub(v, 1, #ARGV[1] + 1) == ARGV[1] .. '\n' then
   redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
@@ -49,7 +58,33 @@ fn validate_lock_input(resource: &str, agent: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn holder_and_note(value: &str) -> (&str, &str) {
+    value.split_once('\n').unwrap_or((value, ""))
+}
+
 impl ShortMemoryClient {
+    /// All reservations that have not expired, sorted by resource.
+    pub fn held_locks(&mut self) -> Result<Vec<HeldLock>, String> {
+        let prefix = super::lock_key("");
+        let keys = self.scan_keys(&format!("{prefix}*"))?;
+        let mut held = Vec::with_capacity(keys.len());
+        for (key, value) in self.get_many(&keys)? {
+            let expires_in_seconds: i64 =
+                self.run(|connection| redis::cmd("TTL").arg(&key).query(connection))?;
+            if expires_in_seconds <= 0 {
+                continue;
+            }
+            let (holder, note) = holder_and_note(&value);
+            held.push(HeldLock {
+                resource: key[prefix.len()..].to_string(),
+                holder: holder.to_string(),
+                note: note.to_string(),
+                expires_in_seconds,
+            });
+        }
+        Ok(held)
+    }
+
     /// Reserves `resource` for `agent` during `ttl_seconds`. The holder calling again renews it.
     pub fn lock(
         &mut self,
@@ -72,10 +107,7 @@ impl ShortMemoryClient {
                     .arg(ttl_seconds)
                     .query::<(i64, String, i64)>(connection)
             })?;
-        let (holder, stored_note) = match current.split_once('\n') {
-            Some((holder, note)) => (holder, note),
-            None => (current.as_str(), ""),
-        };
+        let (holder, stored_note) = holder_and_note(&current);
         Ok(LockState {
             acquired: acquired != 0,
             holder: holder.to_string(),

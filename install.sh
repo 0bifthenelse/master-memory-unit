@@ -124,18 +124,27 @@ print_registration() {
     cat <<EOF
 Add these servers to your MCP client (omp: $omp/mcp.json, under "mcpServers"):
   "master-memory-unit": {"type": "stdio", "command": "$bin/master-memory-unit", "args": [], "timeout": 30000,
-    "env": {"MMU_ROOT": "$root"}},
+    "env": {"MMU_ROOT": "$root", "MMU_ANSWER": "text"}},
   "master-short-memory-unit": {"type": "stdio", "command": "$bin/master-short-memory-unit", "args": [], "timeout": 30000,
-    "env": {"MMU_ROOT": "$root", "MMU_SHORT_REDIS_ADDR": "$redis"}},
+    "env": {"MMU_ROOT": "$root", "MMU_SHORT_REDIS_ADDR": "$redis", "MMU_ANSWER": "text"}},
   "master-memory-unit-imc": {"type": "stdio", "command": "$bin/master-memory-unit-imc", "args": [], "timeout": 30000,
-    "env": {"MMU_SHORT_REDIS_ADDR": "$redis"}}
+    "env": {"MMU_SHORT_REDIS_ADDR": "$redis", "MMU_ANSWER": "text"}}
 EOF
+}
+
+hint_text_answers() {
+    if ! grep -q MMU_ANSWER "$1"; then
+        echo 'omp: shorter answers for agents: add "MMU_ANSWER": "text" to the env of the three servers.'
+    fi
 }
 
 # Points existing omp servers at the new programs. Changes only the three command paths and keeps the file mode.
 register_omp() {
     config=$(readlink -f "$omp/mcp.json" 2>/dev/null) || config=$omp/mcp.json
-    if grep -q "\"$bin/master-memory-unit\"" "$config" 2>/dev/null; then return; fi
+    if grep -q "\"$bin/master-memory-unit\"" "$config" 2>/dev/null; then
+        hint_text_answers "$config"
+        return
+    fi
     if ! grep -q '/MASTER_MEMORY_UNIT"' "$config" 2>/dev/null; then
         print_registration
         return
@@ -146,6 +155,7 @@ register_omp() {
         -e "s#\"[^\"]*/MASTER_MEMORY_UNIT_IMC\"#\"$bin/master-memory-unit-imc\"#" "$config" >"$config.new"
     mv -f "$config.new" "$config"
     echo 'omp: servers point at the new programs. New omp sessions use them.'
+    hint_text_answers "$config"
 }
 
 install_skill() {

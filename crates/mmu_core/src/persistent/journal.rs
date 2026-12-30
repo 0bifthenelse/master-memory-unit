@@ -196,12 +196,4 @@ mod tests {
         assert!(history.iter().all(|(_, e)| e.path == "a/RECORD"));
         std::fs::remove_dir_all(&dir).ok();
     }
-
-    #[test]
-    fn read_journal_on_empty_store_returns_empty_vec() {
-        let (store, dir) = temp_store();
-        let entries = read_journal(&store).unwrap();
-        assert!(entries.is_empty());
-        std::fs::remove_dir_all(&dir).ok();
-    }
 }

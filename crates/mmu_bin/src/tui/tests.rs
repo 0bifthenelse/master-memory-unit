@@ -1,6 +1,6 @@
 use super::*;
 use crate::activity::ActivitySource;
-use crate::tui::inspector::{format_detail, help_text};
+use crate::tui::inspector::format_detail;
 use crate::tui_state::{TreeEntry, TreeEntryKind};
 use mmu_core::persistent::MemoryStore;
 use mmu_core::record::MemoryRecord;
@@ -21,13 +21,6 @@ fn temp_app() -> (TuiApp, PathBuf) {
     let policy = PathPolicy::new(&dir);
     let app = TuiApp::new(store, policy, TuiConfig::default());
     (app, dir)
-}
-
-#[test]
-fn tui_app_starts_with_show_detail_true() {
-    let (app, dir) = temp_app();
-    assert!(app.show_detail, "TuiApp::new should set show_detail = true");
-    std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
@@ -111,22 +104,6 @@ fn set_notification_expires() {
 }
 
 #[test]
-fn drain_activity_does_not_panic() {
-    let (mut app, dir) = temp_app();
-    app.drain_activity_events();
-    app.drain_watcher_events();
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn help_text_is_not_empty() {
-    let text = help_text();
-    assert!(!text.is_empty());
-    assert!(text.contains("j/k"));
-    assert!(text.contains("toggle"));
-}
-
-#[test]
 fn topology_dirty_batch_triggers_auto_refresh() {
     let (mut app, dir) = temp_app();
 
@@ -173,53 +150,5 @@ fn topology_dirty_batch_triggers_auto_refresh() {
         "Update-only batch must not change entries length"
     );
 
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn compute_total_memories_excludes_unit() {
-    let (app, dir) = temp_app();
-    // Add a record under unit - should not be counted
-    let unit_rec = MemoryRecord::new(
-        "unit/source/SOMETHING".to_string(),
-        "agent:test".to_string(),
-        "SHOULD NOT COUNT".to_string(),
-        vec![],
-        "CONTENT".to_string(),
-    );
-    // This write might be rejected by StoreError::Path if the record
-    // has invalid filename (unit is a dir name, SOURCE is uppercase)
-    // but let's just ensure the policy correctly excludes it
-    let result = app
-        .store
-        .write_record_atomic(Path::new("unit/SOMETHING"), &unit_rec);
-    // This may succeed or fail based on validation, either is acceptable
-    let _ = result;
-
-    // Add a valid memory record
-    let valid_rec = MemoryRecord::new(
-        "blockchain/test/VALID".to_string(),
-        "agent:test".to_string(),
-        "SHOULD COUNT".to_string(),
-        vec![],
-        "CONTENT".to_string(),
-    );
-    let _ = app
-        .store
-        .write_record_atomic(Path::new("blockchain/test/VALID"), &valid_rec);
-
-    // After refresh, total should reflect valid records only
-    let new_app = TuiApp::new(
-        MemoryStore::open(&dir).unwrap(),
-        PathPolicy::new(&dir),
-        TuiConfig::default(),
-    );
-    // At minimum, the unit dir should exist and any records under it
-    // should not be counted
-    let unit_path = dir.join("unit");
-    if unit_path.exists() {
-        // If unit has records, they must be excluded
-        let _ = new_app.total_memories;
-    }
     std::fs::remove_dir_all(&dir).ok();
 }

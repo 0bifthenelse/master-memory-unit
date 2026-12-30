@@ -1,7 +1,7 @@
-//! `memory_initialize`, listing, index reads, record reads, stats and history.
+//! `memory_initialize`, `memory_read`, `memory_stats` and `memory_history`.
 use crate::arguments::arg_str;
 use crate::SERVER_VERSION;
-use mmu_core::{aggregate_index, IndexFile};
+use mmu_core::aggregate_index;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -16,42 +16,6 @@ impl crate::McpHandler {
             "short_memory_endpoint": mmu_core::redis_addr().ok(),
             "last_read": self.last_read.as_json(),
         }))
-    }
-
-    pub(crate) fn tool_memory_list(&self, args: &Value) -> Result<Value, String> {
-        let namespace = arg_str(args, "namespace")?;
-        self.check_namespace_not_reserved(&namespace)?;
-        let mut index =
-            aggregate_index(&self.store, Path::new(&namespace)).map_err(|e| e.to_string())?;
-        if namespace.is_empty() {
-            index
-                .entries
-                .retain(|e| !mmu_core::default_skip_top_level_dirs().contains(&e.name.as_str()));
-            index.direct_dir_count = index
-                .entries
-                .iter()
-                .filter(|e| matches!(e.kind, mmu_core::EntryKind::Dir))
-                .count() as u64;
-            index.direct_memory_count = index
-                .entries
-                .iter()
-                .filter(|e| matches!(e.kind, mmu_core::EntryKind::Memory))
-                .count() as u64;
-        }
-        Ok(index_summary(&index))
-    }
-
-    pub(crate) fn tool_memory_get_index(&self, args: &Value) -> Result<Value, String> {
-        let namespace = arg_str(args, "namespace")?;
-        self.check_namespace_not_reserved(&namespace)?;
-        let dir = self
-            .store
-            .resolve_dir_for_read(Path::new(&namespace))
-            .map_err(|e| e.to_string())?;
-        let raw = std::fs::read_to_string(dir.join("INDEX"))
-            .map_err(|_| format!("no INDEX at namespace '{namespace}'"))?;
-        let index = IndexFile::parse(&raw).ok_or("malformed INDEX file")?;
-        Ok(index_summary(&index))
     }
 
     pub(crate) fn tool_memory_read(&mut self, args: &Value) -> Result<Value, String> {
@@ -186,11 +150,16 @@ impl crate::McpHandler {
     pub(crate) fn tool_memory_history(&self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
+        let max_results = args
+            .get("max_results")
+            .and_then(Value::as_u64)
+            .unwrap_or(50) as usize;
         let history = mmu_core::history_for_path(&self.store, &path).map_err(|e| e.to_string())?;
+        let newest = &history[history.len().saturating_sub(max_results)..];
 
-        Ok(json!({
+        let mut answer = json!({
             "path": path,
-            "entries": history.iter().map(|(timestamp, entry)| json!({
+            "entries": newest.iter().map(|(timestamp, entry)| json!({
                 "timestamp": timestamp,
                 "operation": entry.operation,
                 "agent": entry.agent,
@@ -200,28 +169,10 @@ impl crate::McpHandler {
                 "new_hash_prefix": entry.new_hash_prefix,
                 "result": entry.result,
             })).collect::<Vec<_>>(),
-        }))
+        });
+        if newest.len() < history.len() {
+            answer["truncated"] = json!(true);
+        }
+        Ok(answer)
     }
-}
-
-fn index_summary(index: &IndexFile) -> Value {
-    json!({
-        "namespace": index.namespace,
-        "parent_namespace": index.parent_namespace,
-        "direct_dir_count": index.direct_dir_count,
-        "direct_memory_count": index.direct_memory_count,
-        "recursive_memory_count": index.recursive_memory_count,
-        "recursive_bytes": index.recursive_bytes,
-        "recursive_tokens": index.recursive_tokens,
-        "entries": index.entries.iter().map(|e| json!({
-            "kind": format!("{:?}", e.kind),
-            "name": e.name,
-            "summary": e.summary,
-            "tags": e.tags,
-            "revision": e.revision,
-            "bytes": e.content_bytes,
-            "tokens": e.token_estimate,
-            "last_write": e.last_write,
-        })).collect::<Vec<_>>(),
-    })
 }

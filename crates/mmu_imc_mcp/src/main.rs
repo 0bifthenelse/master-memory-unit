@@ -1,4 +1,5 @@
-use mmu_core::{ShortEntry, ShortMemoryClient};
+//! `master-memory-unit-imc` MCP server: messages, presence, notes and the dashboard for agents.
+use mmu_core::{ServerSettings, ShortEntry, ShortMemoryClient};
 use serde_json::{json, Value};
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -6,9 +7,14 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 mod admin_feed;
+mod dashboard;
 mod messages;
+mod notes;
 mod presence;
+mod rooms;
+mod text_layouts;
 mod tool_defs;
+mod waiting;
 
 #[cfg(test)]
 mod tests;
@@ -20,10 +26,14 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const BOARD_NAMESPACE: &str = "imc_board";
 const DM_NAMESPACE: &str = "imc_dm";
 const PRESENCE_NAMESPACE: &str = "imc_presence";
+/// Messages in one room.
 const BOARD_CAP: usize = 200;
+/// Private messages of all agents together.
 const DM_CAP: usize = 500;
 const ONLINE_WINDOW_SECS: i64 = 60;
-const PRESENCE_STALE_SECS: i64 = 300;
+const PRESENCE_TTL_SECONDS: u64 = 3600;
+/// Lifetime of messages and of read marks: 7 days.
+const MESSAGE_TTL_SECONDS: u64 = 604_800;
 const ADMIN_ID: &str = "agent:admin";
 
 fn now_rfc3339() -> String {
@@ -66,12 +76,9 @@ fn sanitize_agent(agent: &str) -> String {
     replaced.chars().take(32).collect()
 }
 
-fn make_message_id(agent: &str) -> String {
-    let millis = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    format!("{millis}-{}-{}", rand6hex(), sanitize_agent(agent))
+/// What follows the stamp in a message id.
+fn id_suffix(agent: &str) -> String {
+    format!("-{}-{}", rand6hex(), sanitize_agent(agent))
 }
 
 fn validate_agent(raw: &str) -> Result<String, String> {
@@ -144,16 +151,31 @@ fn dm_summary(entry: &ShortEntry, parsed: &Value, include_text: bool) -> Value {
 
 pub struct ImcMcpHandler {
     redis: ShortMemoryClient,
+    addr: String,
+    settings: ServerSettings,
+    /// False in the main loop: a call that sleeps there would hold up all other agents.
+    can_wait: bool,
 }
 
 impl ImcMcpHandler {
     pub fn new(addr: &str) -> Result<Self, String> {
-        let redis = ShortMemoryClient::new(addr)?;
-        Ok(ImcMcpHandler { redis })
+        Ok(ImcMcpHandler {
+            redis: ShortMemoryClient::new(addr)?,
+            addr: addr.to_string(),
+            settings: ServerSettings::default(),
+            can_wait: false,
+        })
     }
-}
 
-impl ImcMcpHandler {
+    /// A second handler with its own connection, for one call that waits.
+    fn to_waiting(&self) -> Result<Self, String> {
+        Ok(ImcMcpHandler {
+            settings: self.settings,
+            can_wait: true,
+            ..ImcMcpHandler::new(&self.addr)?
+        })
+    }
+
     pub fn handle_request(&mut self, method: &str, params: &Value) -> Result<Value, (i64, String)> {
         match method {
             "initialize" => Ok(json!({
@@ -161,7 +183,9 @@ impl ImcMcpHandler {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
             })),
-            "tools/list" => Ok(json!({"tools": tool_defs::tool_defs()})),
+            "tools/list" => Ok(self
+                .settings
+                .list_tools(tool_defs::tool_defs(), tool_defs::MAINTENANCE_TOOLS)),
             "tools/call" => self.handle_tool_call(params),
             _ => Err((-32601, format!("method not found: {method}"))),
         }
@@ -184,30 +208,23 @@ impl ImcMcpHandler {
             "imc_online" => self.tool_imc_online(),
             "imc_admin_feed" => self.tool_imc_admin_feed(args),
             "imc_stats" => self.tool_imc_stats(),
+            "imc_dashboard" => self.tool_imc_dashboard(args),
+            "imc_note" => self.tool_imc_note(args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
 
-        match result {
-            Ok(payload) => Ok(json!({
-                "content": [{"type": "text", "text": payload.to_string()}],
-                "isError": false
-            })),
-            Err(message) => Ok(json!({
-                "content": [{"type": "text", "text": message}],
-                "isError": true
-            })),
-        }
+        Ok(self
+            .settings
+            .answer_tool(text_layouts::LAYOUTS, name, &result))
     }
 }
+
 fn main() -> io::Result<()> {
     if mmu_core::rpc::print_version(SERVER_NAME, SERVER_VERSION) {
         return Ok(());
     }
     let addr = mmu_core::redis_addr().map_err(io::Error::other)?;
     let mut handler = ImcMcpHandler::new(&addr).map_err(io::Error::other)?;
-    mmu_core::rpc::serve_stdio(
-        io::stdin().lock(),
-        io::stdout().lock(),
-        &mut |method, params| handler.handle_request(method, params),
-    )
+    handler.settings = ServerSettings::from_env();
+    waiting::serve(handler, io::stdin().lock(), io::stdout())
 }

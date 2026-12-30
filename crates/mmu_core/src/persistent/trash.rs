@@ -1,73 +1,30 @@
+use super::change_log::Change;
 use super::files::{atomic_write_bytes_with_metadata, FileMetadata};
 use super::generation::{search_visible_path, SearchMutationToken};
 use super::journal::{append_journal_entry, JournalEntry};
 use super::locks::RecordLock;
-use super::{MemoryStore, StoreError, TRASH_NAMESPACE};
-use crate::record::MemoryRecord;
+use super::{read_parsed, MemoryStore, StoreError, TRASH_NAMESPACE};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
+fn sync_dir(dir: &Path) {
+    if let Ok(handle) = File::open(dir) {
+        let _ = handle.sync_all();
+    }
+}
+
 impl MemoryStore {
     /// Moves a record from `from` to `to` via an atomic same-filesystem
-    /// rename, fsyncing both parent directories. A valid envelope is rewritten
-    /// after the rename so its serialized PATH always matches its location.
+    /// rename. A valid envelope is rewritten after the rename so its
+    /// serialized PATH always matches its location.
     pub fn move_record(&self, from: &Path, to: &Path) -> Result<(), StoreError> {
         let from_full = self.confined_record_path(from)?;
         if !from_full.is_file() {
             return Err(StoreError::NotFound(from.display().to_string()));
         }
         let to_full = self.confined_record_path(to)?;
-        if to_full.exists() {
-            return Err(StoreError::AlreadyExists(to.display().to_string()));
-        }
-        let metadata = FileMetadata::from_metadata(&fs::symlink_metadata(&from_full)?);
-        let mutation = (search_visible_path(from) || search_visible_path(to))
-            .then(|| {
-                SearchMutationToken::create(
-                    self,
-                    &format!("MOVE:{}:{}", from.display(), to.display()),
-                )
-            })
-            .transpose()?;
-
-        fs::rename(&from_full, &to_full)?;
-        if let Ok(raw) = fs::read_to_string(&to_full) {
-            if let Ok(mut record) = MemoryRecord::parse(&raw) {
-                record.path = to.to_string_lossy().to_string();
-                let dir = to_full.parent().ok_or_else(|| {
-                    StoreError::Io(io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))
-                })?;
-                let filename = to_full
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid record filename")
-                    })?;
-                atomic_write_bytes_with_metadata(
-                    dir,
-                    filename,
-                    record.serialize().as_bytes(),
-                    Some(metadata),
-                    true,
-                )?;
-            }
-        }
-
-        if let Some(from_dir) = from_full.parent() {
-            if let Ok(handle) = File::open(from_dir) {
-                let _ = handle.sync_all();
-            }
-        }
-        if let Some(to_dir) = to_full.parent() {
-            if let Ok(handle) = File::open(to_dir) {
-                let _ = handle.sync_all();
-            }
-        }
-        if let Some(mutation) = mutation {
-            mutation.commit()?;
-        }
-        Ok(())
+        self.relocate(from, &from_full, to, &to_full)
     }
 
     /// Repair-only move that accepts legacy non-singular source components.
@@ -78,42 +35,69 @@ impl MemoryStore {
         if !from_full.is_file() {
             return Err(StoreError::NotFound(from.display().to_string()));
         }
+        self.relocate(from, &from_full, to, &to_full)
+    }
+
+    fn relocate(
+        &self,
+        from: &Path,
+        from_full: &Path,
+        to: &Path,
+        to_full: &Path,
+    ) -> Result<(), StoreError> {
         if to_full.exists() {
             return Err(StoreError::AlreadyExists(to.display().to_string()));
         }
-        let metadata = FileMetadata::from_metadata(&fs::symlink_metadata(&from_full)?);
-        let mutation = (search_visible_path(from) || search_visible_path(to))
+        let parent_of = |path: &Path| -> Result<PathBuf, StoreError> {
+            let no_parent = || io::Error::new(io::ErrorKind::InvalidInput, "no parent dir");
+            Ok(path.parent().ok_or_else(no_parent)?.to_path_buf())
+        };
+        let (from_dir, to_dir) = (parent_of(from_full)?, parent_of(to_full)?);
+        let filename = to_full
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "invalid record filename")
+            })?;
+        let metadata = FileMetadata::from_metadata(&fs::symlink_metadata(from_full)?);
+        let (from_visible, to_visible) = (search_visible_path(from), search_visible_path(to));
+        let mutation = (from_visible || to_visible)
             .then(|| {
-                SearchMutationToken::create(
-                    self,
-                    &format!("REPAIR_MOVE:{}:{}", from.display(), to.display()),
-                )
+                let identity = format!("MOVE:{}:{}", from.display(), to.display());
+                SearchMutationToken::create(self, &identity)
             })
             .transpose()?;
-        fs::rename(&from_full, &to_full)?;
-        if let Ok(raw) = fs::read_to_string(&to_full) {
-            if let Ok(mut record) = MemoryRecord::parse(&raw) {
-                record.path = to.to_string_lossy().to_string();
-                let dir = to_full.parent().ok_or_else(|| {
-                    StoreError::Io(io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))
-                })?;
-                let filename = to_full
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidInput, "invalid record filename")
-                    })?;
-                atomic_write_bytes_with_metadata(
-                    dir,
-                    filename,
-                    record.serialize().as_bytes(),
-                    Some(metadata),
-                    true,
-                )?;
-            }
+
+        fs::rename(from_full, to_full)?;
+        let moved = read_parsed(to_full).map(|mut record| {
+            record.path = to.to_string_lossy().to_string();
+            record
+        });
+        if let Some(record) = &moved {
+            let bytes = record.serialize();
+            // This also syncs the folder.
+            atomic_write_bytes_with_metadata(
+                &to_dir,
+                filename,
+                bytes.as_bytes(),
+                Some(metadata),
+                true,
+            )?;
+        } else {
+            sync_dir(&to_dir);
+        }
+        if from_dir != to_dir {
+            sync_dir(&from_dir);
         }
         if let Some(mutation) = mutation {
-            mutation.commit()?;
+            let mut changes = Vec::with_capacity(2);
+            if from_visible {
+                changes.push(Change::Cut(from));
+            }
+            if let Some(record) = moved.as_ref().filter(|_| to_visible) {
+                changes.push(Change::Put(record));
+            }
+            mutation.commit(&changes)?;
         }
         Ok(())
     }
@@ -215,7 +199,7 @@ impl MemoryStore {
         );
 
         result?;
-        mutation.commit()?;
+        mutation.commit(&[])?;
         Ok(())
     }
 }

@@ -176,12 +176,19 @@ pub(super) fn atomic_write_bytes_with_metadata(
 /// Writes `contents` into `dir/filename` atomically using the standard
 /// 0600/owner inherited from the creating process. Always durable (fsynced).
 pub fn atomic_write_bytes(dir: &Path, filename: &str, contents: &[u8]) -> io::Result<()> {
-    atomic_write_bytes_with_metadata(dir, filename, contents, None, true).map_err(|error| {
-        match error {
-            StoreError::Io(error) => error,
-            other => io::Error::other(other),
-        }
-    })
+    atomic_write_bytes_with_metadata(dir, filename, contents, None, true).map_err(into_io_error)
+}
+
+/// Like `atomic_write_bytes` without fsync: only for files that can be built again from the records.
+pub fn atomic_write_derived(dir: &Path, filename: &str, contents: &[u8]) -> io::Result<()> {
+    atomic_write_bytes_with_metadata(dir, filename, contents, None, false).map_err(into_io_error)
+}
+
+fn into_io_error(error: StoreError) -> io::Error {
+    match error {
+        StoreError::Io(error) => error,
+        other => io::Error::other(other),
+    }
 }
 
 impl MemoryStore {

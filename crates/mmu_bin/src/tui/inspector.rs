@@ -90,6 +90,7 @@ pub fn help_text() -> &'static str {
     "j/k or up/down · move selection\n\
      enter · toggle expand/collapse\n\
      / · filter by name\n\
+     g · graph of the selection\n\
      d · toggle inspector\n\
      x · trash record\n\
      r · refresh tree\n\

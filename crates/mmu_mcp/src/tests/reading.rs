@@ -282,6 +282,8 @@ fn read_only_tools_leave_files_unchanged_and_create_no_unit_directory() {
         "memory_write",
         json!({"path": "a/RECORD", "summary": "S", "content": "C", "agent": "agent:test"}),
     );
+    // The first use of the search index saves it.
+    call_payload(&mut handler, "memory_search", json!({"query": "S"}));
     let before = store_entries(&dir);
     for (name, arguments) in [
         ("memory_list", json!({"namespace": ""})),

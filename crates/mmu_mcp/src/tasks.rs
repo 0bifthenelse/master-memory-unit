@@ -1,7 +1,7 @@
 //! Agenda, task cleanup, periodic cleanup stamp and task argument parsing.
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub(crate) const TASK_CLEANUP_STAMP: &str = "TASK_CLEANUP_LAST";
@@ -72,25 +72,22 @@ impl crate::McpHandler {
 
         let mut trashed = 0u64;
         if !dry_run && !expired.is_empty() {
-            let g_before = self.search_generation_now();
-            let mut index_paths = Vec::new();
-            let mut changes = Vec::new();
+            let mut changed_paths: Vec<PathBuf> = Vec::new();
             let mut first_error = None;
             for (path, _, _, _) in &expired {
                 match self.store.trash_record(Path::new(path)) {
                     Ok(trash_path) => {
                         trashed += 1;
-                        index_paths.push(path.clone());
-                        index_paths.push(trash_path.to_string_lossy().to_string());
-                        changes.push((path.clone(), None));
+                        changed_paths.push(PathBuf::from(path));
+                        changed_paths.push(trash_path);
                     }
                     Err(error) => {
                         first_error.get_or_insert(format!("{path}: {error}"));
                     }
                 }
             }
-            let refs: Vec<&str> = index_paths.iter().map(String::as_str).collect();
-            self.after_mutation(g_before, &refs, changes, Some(trashed))?;
+            let paths: Vec<&Path> = changed_paths.iter().map(PathBuf::as_path).collect();
+            self.after_mutation(&paths)?;
             if let Some(error) = first_error {
                 return Err(format!(
                     "task cleanup trashed {trashed} record(s) then failed: {error}"

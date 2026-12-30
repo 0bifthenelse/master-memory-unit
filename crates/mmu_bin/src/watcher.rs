@@ -61,7 +61,7 @@ impl MemoryWatcher {
             policy,
             events_rx: event_rx,
             last_scan: Instant::now(),
-            poll_interval: Duration::from_secs(5),
+            poll_interval: Duration::from_secs(60),
             directory_snapshot,
         })
     }
@@ -238,8 +238,9 @@ mod notify_impl {
 
         let _ = init_tx.send(Ok(()));
 
+        // Keep the watcher alive for the process lifetime; no periodic wake.
         loop {
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::park();
         }
     }
 }

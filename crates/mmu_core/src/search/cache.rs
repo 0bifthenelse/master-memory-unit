@@ -2,38 +2,27 @@
 use super::snapshot::{load_snapshot, save_snapshot};
 use super::{PathMeta, SearchIndex};
 use crate::path_policy::PathPolicy;
-use crate::persistent::MemoryStore;
-use crate::record::MemoryRecord;
-use std::path::PathBuf;
+use crate::persistent::change_log::{self, ChangeLog, LoggedChange};
+use crate::persistent::{MemoryStore, StoreError};
 use std::time::{Duration, Instant};
 
 const BUSY: &str = "SEARCH_INDEX_BUSY";
+/// A longer log is replaced by a new saved index. 256 KB are about 150 changes, read in 2 ms.
+const MAX_LOG_BYTES: usize = 256 * 1024;
 
 struct CachedIndex {
     generation: u64,
     index: SearchIndex,
 }
 
-/// Search index of this process. Key: store generation. Limit: one index. Cleared when another writer moved the store.
+/// Search index of this process. Key: store generation. Limit: one index. Changes of all writers come from the change log.
 #[derive(Default)]
 pub struct SearchCache {
     cached: Option<CachedIndex>,
 }
 
-fn search_dir(store: &MemoryStore) -> PathBuf {
-    store.root().join("internal/search")
-}
-
 fn generation_of(store: &MemoryStore) -> Result<u64, String> {
     store.search_generation().map_err(|error| error.to_string())
-}
-
-/// Search-visible paths: the first component is not internal, trash or unit.
-pub fn search_visible(path: &str) -> bool {
-    !matches!(
-        path.split('/').next().unwrap_or_default(),
-        "internal" | "trash" | "unit"
-    )
 }
 
 /// Waits up to 5 seconds until no writer is between its record and its generation.
@@ -79,10 +68,16 @@ impl SearchCache {
             {
                 return Ok("memory");
             }
+            // Before the saved index: a writer of that index empties the log after it.
+            let log = ChangeLog::read(&store.search_dir());
+            if self.catch_up(store, &log, generation) {
+                return Ok("memory");
+            }
             // Released before the next index is loaded, so two never exist at once.
             self.cached = None;
-            if let Some(index) = load_snapshot(&search_dir(store), generation) {
-                self.cached = Some(CachedIndex { generation, index });
+            self.cached = load_snapshot(&store.search_dir(), generation)
+                .map(|(generation, index)| CachedIndex { generation, index });
+            if self.catch_up(store, &log, generation) {
                 return Ok("persisted");
             }
             if self.rebuild(store, policy, generation)?.is_some() {
@@ -92,7 +87,32 @@ impl SearchCache {
         Err(BUSY.to_string())
     }
 
-    /// Reads every record and saves the snapshot for `generation`. `None` when a writer moved the store meanwhile.
+    /// Applies the logged changes up to `generation`. False when a step is missing: nothing is changed then.
+    fn catch_up(&mut self, store: &MemoryStore, log: &ChangeLog, generation: u64) -> bool {
+        let Some(cached) = self.cached.as_mut() else {
+            return false;
+        };
+        let Some(changes) = log.changes(cached.generation, generation) else {
+            return false;
+        };
+        for change in changes {
+            match change {
+                LoggedChange::Put(record) => {
+                    cached
+                        .index
+                        .insert(PathMeta::from_record(&record.path, &record));
+                }
+                LoggedChange::Cut(path) => cached.index.remove_path(&path),
+            }
+        }
+        cached.generation = generation;
+        if log.len() > MAX_LOG_BYTES {
+            save_base(store, cached);
+        }
+        true
+    }
+
+    /// Reads every record and saves the index for `generation`. `None` when a writer moved the store meanwhile.
     pub fn rebuild(
         &mut self,
         store: &MemoryStore,
@@ -106,54 +126,26 @@ impl SearchCache {
         if generation_of(store)? != generation {
             return Ok(None);
         }
-        let dir = search_dir(store);
-        std::fs::create_dir_all(&dir)
-            .and_then(|()| save_snapshot(&dir, generation, &index))
-            .map_err(|error| error.to_string())?;
         let cached = self.cached.insert(CachedIndex { generation, index });
+        save_base(store, cached);
         Ok(Some(&cached.index))
     }
+}
 
-    /// Applies one known mutation and saves the snapshot, so no later reader has to walk the store.
-    /// `expected_bumps`: how often this mutation moved the generation. Any other distance means that
-    /// a different writer came between, and the next search loads or rebuilds the index.
-    pub fn apply_changes(
-        &mut self,
-        store: &MemoryStore,
-        generation_before: u64,
-        expected_bumps: u64,
-        changes: Vec<(String, Option<MemoryRecord>)>,
-    ) {
-        let cached = self.cached.take();
-        let Ok(generation) = store.search_generation() else {
-            return;
-        };
-        if generation_before.checked_add(expected_bumps) != Some(generation) {
-            return;
+/// Saves the index and empties the change log, unless a writer moved the store meanwhile.
+/// A failure costs the next process time, never a result.
+fn save_base(store: &MemoryStore, cached: &CachedIndex) {
+    let save = || -> Result<(), StoreError> {
+        let _guard = store.lock_generation()?;
+        if store.search_generation()? == cached.generation {
+            let dir = store.search_dir();
+            std::fs::create_dir_all(&dir)?;
+            save_snapshot(&dir, cached.generation, &cached.index)?;
+            change_log::clear(&dir)?;
         }
-        if expected_bumps == 0 {
-            self.cached = cached;
-            return;
-        }
-        let dir = search_dir(store);
-        let Some(mut index) = cached
-            .filter(|cached| cached.generation == generation_before)
-            .map(|cached| cached.index)
-            .or_else(|| load_snapshot(&dir, generation_before))
-        else {
-            return;
-        };
-        for (path, record) in changes {
-            match record {
-                Some(record) if search_visible(&path) => {
-                    index.insert(PathMeta::from_record(&path, &record));
-                }
-                _ => index.remove_path(&path),
-            }
-        }
-        if let Err(error) = save_snapshot(&dir, generation, &index) {
-            eprintln!("[master-memory-unit] search snapshot save failed: {error}");
-        }
-        self.cached = Some(CachedIndex { generation, index });
+        Ok(())
+    };
+    if let Err(error) = save() {
+        eprintln!("[mmu] search index not saved: {error}");
     }
 }

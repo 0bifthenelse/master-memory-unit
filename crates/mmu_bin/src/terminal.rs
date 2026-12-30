@@ -1,7 +1,7 @@
 use crate::activity;
 use crate::commands::open_store_or_exit;
-use crate::render::{fg, render_tui, CYAN, TEXT};
-use crate::tui::inspector::help_text;
+use crate::render::{render_help, render_tui};
+use crate::tui::graph::{GraphKey, GraphView};
 use crate::tui::{TuiApp, TuiConfig};
 use crate::tui_state;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
@@ -11,9 +11,6 @@ use crossterm::terminal::{
 };
 use mmu_core::PathPolicy;
 use ratatui::backend::CrosstermBackend;
-use ratatui::style::Style;
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Terminal;
 use std::io;
 use std::time::Duration;
@@ -52,45 +49,54 @@ pub(crate) fn run_tui() -> io::Result<()> {
     let mut input_mode = InputMode::Normal;
 
     let result = (|| -> io::Result<()> {
+        let mut needs_redraw = true;
+        let mut was_moving = false;
+
         loop {
             // ── Tick: process events before render ──────────────────
-            app.drain_activity_events();
-            app.drain_watcher_events();
+            let activity_changed = app.drain_activity_events();
             app.activity.expire_stale();
-            app.check_notification_expiry();
+            let notification_expired = app.check_notification_expiry();
+            let moving = app.is_moving();
 
-            // ── Render ──────────────────────────────────────────────
-            terminal.draw(|frame| {
-                render_tui(frame, &mut app, &input_mode, supports_truecolor);
-            })?;
-
-            // ── Help overlay on top of frame ────────────────────────
-            if app.show_help {
+            // ── Render only on change or while something moves ──────
+            if needs_redraw || activity_changed || notification_expired || moving || was_moving {
                 terminal.draw(|frame| {
-                    let area = frame.area();
-                    let outer = Block::default()
-                        .borders(Borders::ALL)
-                        .title(" help ")
-                        .border_style(Style::default().fg(fg(CYAN, supports_truecolor)));
-                    let inner = outer.inner(area);
-                    let help_para = Paragraph::new(Line::from(Span::styled(
-                        help_text(),
-                        Style::default().fg(fg(TEXT, supports_truecolor)),
-                    )))
-                    .block(outer);
-                    frame.render_widget(help_para, inner);
+                    render_tui(frame, &mut app, &input_mode, supports_truecolor);
+                    if app.show_help {
+                        render_help(frame, supports_truecolor);
+                    }
                 })?;
+                needs_redraw = false;
             }
+            // Draw once more when movement ends, then rest until input.
+            was_moving = moving;
 
-            // ── Input with 100 ms poll ──────────────────────────────
-            if !event::poll(Duration::from_millis(100))? {
+            // ── Input with 100 ms poll while moving, else 250 ms ────
+            let poll_ms = if moving { 100 } else { 250 };
+            if !event::poll(Duration::from_millis(poll_ms))? {
                 continue;
             }
 
-            let Event::Key(key) = event::read()? else {
-                continue;
+            let key = match event::read()? {
+                Event::Resize(..) => {
+                    needs_redraw = true;
+                    continue;
+                }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    needs_redraw = true;
+                    key
+                }
+                _ => continue,
             };
-            if key.kind != KeyEventKind::Press {
+
+            if let Some(view) = &mut app.graph {
+                match view.press(key.code, &app.store, &app.policy) {
+                    GraphKey::Stay => {}
+                    GraphKey::ToggleHelp => app.show_help = !app.show_help,
+                    GraphKey::Leave if app.show_help => app.show_help = false,
+                    GraphKey::Leave => app.graph = None,
+                }
                 continue;
             }
 
@@ -152,6 +158,7 @@ pub(crate) fn run_tui() -> io::Result<()> {
                         app.tree.toggle_expand(&app.store);
                         app.visible_count = app.tree.entries.len();
                     }
+                    KeyCode::Char('g') => app.graph = Some(GraphView::open(&app)),
                     KeyCode::Char('d') => {
                         // Toggle inspector
                         app.show_detail = !app.show_detail;

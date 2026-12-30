@@ -299,6 +299,11 @@ impl DeploymentAnimator {
         frames
     }
 
+    /// Returns true while any path is active or queued for animation.
+    pub fn is_moving(&self) -> bool {
+        !self.active.is_empty() || !self.pending.is_empty()
+    }
+
     pub fn pending_count(&self) -> usize {
         self.pending.len()
     }
@@ -464,6 +469,11 @@ impl RecentActivityTracker {
             children.retain(|child| self.states.contains_key(child));
             !children.is_empty()
         });
+    }
+
+    /// Returns true when no tracked path remains.
+    pub fn is_empty(&self) -> bool {
+        self.states.is_empty()
     }
 
     pub fn active_count(&self) -> usize {

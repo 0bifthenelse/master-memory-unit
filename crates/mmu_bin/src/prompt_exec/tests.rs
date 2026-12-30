@@ -114,7 +114,7 @@ fn list_returns_direct_entries() {
 fn stats_reflects_stored_records() {
     let (store, dir) = temp_store();
     seed(&store, "a/RECORD", &[], "S", "TWELVE CHARS");
-    mmu_core::index::update_index_and_ancestors(&store, Path::new("a")).unwrap();
+    update_indexes(&store, &[Path::new("a/RECORD")]).unwrap();
 
     let response = execute_command(&PromptCommand::Stats, &store);
     match response {

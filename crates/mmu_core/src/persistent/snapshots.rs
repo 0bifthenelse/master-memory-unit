@@ -1,6 +1,7 @@
+use super::change_log::Change;
 use super::files::{atomic_write_bytes_with_metadata, FileMetadata};
-use super::generation::{search_visible_path, SearchMutationToken, SearchProjection};
-use super::{serialized_hash, MemoryStore, StoreError};
+use super::generation::{is_same_for_search, search_visible_path, SearchMutationToken};
+use super::{read_parsed, serialized_hash, MemoryStore, StoreError};
 use crate::record::MemoryRecord;
 use std::fs;
 use std::io;
@@ -62,15 +63,12 @@ impl MemoryStore {
         }
 
         let full = self.confined_record_path(rel)?;
-        let previous_projection = fs::read_to_string(&full)
-            .ok()
-            .and_then(|raw| MemoryRecord::parse(&raw).ok())
-            .map(|record| SearchProjection::from(&record));
-        let next_projection = SearchProjection::from(&parsed);
-        let mutation = (search_visible_path(rel)
-            && previous_projection.as_ref() != Some(&next_projection))
-        .then(|| SearchMutationToken::create(self, &canonical))
-        .transpose()?;
+        let previous = read_parsed(&full);
+        let is_visible_change = search_visible_path(rel)
+            && !previous.is_some_and(|previous| is_same_for_search(&previous, &parsed));
+        let mutation = is_visible_change
+            .then(|| SearchMutationToken::create(self, &canonical))
+            .transpose()?;
         let dir = full.parent().ok_or_else(|| {
             StoreError::Io(io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))
         })?;
@@ -85,7 +83,7 @@ impl MemoryStore {
             true,
         )?;
         if let Some(mutation) = mutation {
-            mutation.commit()?;
+            mutation.commit(&[Change::Put(&parsed)])?;
         }
         Ok(())
     }

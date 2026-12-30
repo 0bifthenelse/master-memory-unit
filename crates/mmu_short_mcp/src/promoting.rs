@@ -1,6 +1,6 @@
 use mmu_core::{
-    normalize_record_input, normalize_tags, resolve_input_path, short_key, update_index_for_record,
-    MemoryRecord,
+    normalize_record_input, normalize_tags, resolve_input_path, short_key, update_indexes,
+    MemoryRecord, StoreError,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -31,12 +31,6 @@ impl ShortMcpHandler {
             .get(&redis_key)?
             .ok_or_else(|| format!("no short-term entry at '{redis_key}'"))?;
 
-        if self.store.read_record(Path::new(&persistent_path)).is_ok() {
-            return Err(format!(
-                "persistent record already exists at '{persistent_path}'"
-            ));
-        }
-
         let normalized = normalize_record_input(&persistent_path, &summary, &entry.content)
             .map_err(|e| e.to_string())?;
         let record = MemoryRecord::new(
@@ -46,16 +40,16 @@ impl ShortMcpHandler {
             normalize_tags(&tags),
             normalized.content.clone(),
         );
-        let generation = self.store.search_generation().unwrap_or(u64::MAX);
+        let rel = Path::new(&persistent_path);
         self.store
-            .write_record_atomic(Path::new(&persistent_path), &record)
-            .map_err(|e| e.to_string())?;
-
-        update_index_for_record(&self.store, Path::new(&persistent_path))
-            .map_err(|e| e.to_string())?;
-        let change = vec![(persistent_path, Some(record.clone()))];
-        self.search
-            .apply_changes(&self.store, generation, 1, change);
+            .create_record(rel, &record)
+            .map_err(|error| match error {
+                StoreError::AlreadyExists(_) => {
+                    format!("persistent record already exists at '{persistent_path}'")
+                }
+                other => other.to_string(),
+            })?;
+        update_indexes(&self.store, &[rel]).map_err(|e| e.to_string())?;
 
         Ok(json!({
             "redis_key": redis_key,

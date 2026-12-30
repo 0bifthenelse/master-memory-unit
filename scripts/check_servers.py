@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Checks the real server programs over JSON-RPC, on an empty memory folder and a private Redis.
 
-Usage: check_servers.py --bin DIR [--baseline FILE] [--records 550]
-Exits with 1 on the first failed check. Prints peak memory and search times at the end.
+Usage: check_servers.py --bin DIR [--baseline DIR] [--records 550]
+--baseline names a folder with older programs: for the numbers, and for checks of old beside new servers.
+Exits with 1 on the first failed check. Prints memory, times and written bytes first.
 """
 import argparse
 import datetime
@@ -16,9 +17,11 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
-TOOL_COUNTS = {"master-memory-unit": 24, "master-short-memory-unit": 12, "master-memory-unit-imc": 8}
+TOOL_COUNTS = {"master-memory-unit": 25, "master-short-memory-unit": 12, "master-memory-unit-imc": 10}
+DAILY_TOOL_COUNTS = {"master-memory-unit": 14, "master-short-memory-unit": 10, "master-memory-unit-imc": 8}
 AGENT = "agent:check"
 # Two words of `seed`: `letters` of 1 and 2.
 SEED_QUERY = "baaaaa caaaaa"
@@ -54,14 +57,20 @@ class Server:
         self.process.stdout.close()
         Server.running.remove(self)
 
-    def request(self, method, params):
-        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+    def send(self, method, params, number=1):
+        line = json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params})
         self.process.stdin.write(line + "\n")
         self.process.stdin.flush()
+
+    def receive(self):
         answer = self.process.stdout.readline()
         if not answer:
-            raise CheckFailed(f"{method}: the server closed its output")
-        answer = json.loads(answer)
+            raise CheckFailed("the server closed its output")
+        return json.loads(answer)
+
+    def request(self, method, params):
+        self.send(method, params)
+        answer = self.receive()
         if "error" in answer:
             raise CheckFailed(f"{method} {params}: {answer['error']['message']}")
         return answer["result"]
@@ -82,6 +91,11 @@ class Server:
         result = self.request("tools/call", {"name": tool, "arguments": arguments})
         check(f"{tool} {arguments} is refused", result["isError"])
         return result["content"][0]["text"]
+
+    def written_bytes(self):
+        """Bytes that the server has given to write calls so far."""
+        lines = pathlib.Path(f"/proc/{self.process.pid}/io").read_text().splitlines()
+        return int(next(line for line in lines if line.startswith("wchar:")).split()[1])
 
     def peak_megabytes(self):
         # Not ru_maxrss: Linux carries the size of the parent, here Python, over into it.
@@ -149,8 +163,11 @@ class Setup:
             "MMU_SHORT_REDIS_ADDR": f"redis+unix://{self.redis.socket}",
         }
 
-    def server(self, name):
-        return Server(self.programs / name, self.env())
+    def server(self, name, **more):
+        return Server(self.programs / name, {**self.env(), **more})
+
+    def search_file(self, name):
+        return self.memory / "internal/search" / name
 
 
 def letters(number, length):
@@ -221,6 +238,149 @@ def check_words(setup):
         check("pack has partial records", len(chunks) > 2)
         check("complete records", [chunk.get("partial", False) for chunk in chunks[:2]], [False, False])
         check("size of the others", all(len(chunk["excerpt"].encode()) <= 300 for chunk in chunks[2:]))
+
+
+def write_note(server, path, content):
+    return server.call("memory_write", path=path, summary="s", content=content, agent=AGENT)
+
+
+def check_change_log(setup):
+    base, log = setup.search_file("SEARCH_INDEX"), setup.search_file("SEARCH_CHANGE")
+    with setup.server("master-memory-unit") as writer, setup.server("master-memory-unit") as reader:
+        reader.call("memory_search", query="x")
+        before = base.read_bytes(), log.stat().st_size
+        write_note(writer, "project/log/ONE", "pangolin")
+        check("saved index after a write", base.read_bytes() == before[0])
+        grown = log.stat().st_size - before[1]
+        check(f"change log grows a little ({grown} bytes)", 0 < grown < 4096)
+        answer = reader.call("memory_search", query="pangolin")
+        check("record of a foreign writer", paths(answer["hits"]), ["project/log/ONE"])
+        check("search after a foreign writer", answer["index_source"], "memory")
+
+        log.write_bytes(log.read_bytes()[:-10])
+        write_note(writer, "project/log/TWO", "pangolin")
+        for source in ("rebuilt", "memory"):
+            with_damage = writer.call("memory_search", query="pangolin", namespace_filter="project/log")
+            check("records after a damaged log", len(with_damage["hits"]), 2)
+            check("search after a damaged log", with_damage["index_source"], source)
+
+
+def check_old_beside_new(setup, baseline):
+    """Both orders, and both kinds of start: a server that already has an index, and a fresh one."""
+    old = baseline / "master-memory-unit"
+    new = setup.programs / "master-memory-unit"
+    for round_number, (writer_program, reader_program) in enumerate([(old, new), (new, old)] * 2):
+        word = letters(round_number, 3) + "meerkat"
+        path = f"project/mixed/NOTE_{letters(round_number, 2).upper()}"
+        with Server(writer_program, setup.env()) as writer, Server(reader_program, setup.env()) as reader:
+            if round_number > 1:
+                reader.call("memory_search", query="x")
+                writer.call("memory_search", query="x")
+            write_note(writer, path, word)
+            for server in (reader, writer):
+                check("record of the other version", paths(server.call("memory_search", query=word)["hits"]), [path])
+
+
+def owner_of(pid):
+    stat = pathlib.Path(f"/proc/{pid}/stat").read_text()
+    start = stat.rsplit(")", 1)[1].split()[19]
+    boot = pathlib.Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    names = [os.readlink(f"/proc/{pid}/ns/{kind}") for kind in ("pid", "time")]
+    return "\t".join([f"OWNER={boot}", *names, str(pid), start]) + "\n"
+
+
+def check_killed_writer(setup):
+    process = subprocess.Popen(["sleep", "60"])
+    owner = owner_of(process.pid)
+    process.kill()
+    process.wait()
+    path = "project/fresh/NOTE"
+    dirty = setup.search_file("dirty")
+    lock = setup.memory / "internal/locks" / hashlib.sha256(path.encode()).hexdigest().upper()
+    for file in (dirty / "KILLED", lock):
+        file.write_text(owner)
+    with setup.server("master-memory-unit") as server:
+        start = time.monotonic()
+        check("search after a killed writer", paths(server.call("memory_search", query="needle")["hits"]), [path])
+        revision = server.call("memory_read", path=path, metadata_only=True)["revision"]
+        server.call("memory_update", path=path, expected_revision=revision, summary="fresh", agent=AGENT)
+        check("a killed writer blocks nobody", time.monotonic() - start < 1)
+        check("its token is gone", list(dirty.iterdir()), [])
+
+
+def check_edits(server):
+    path = "todo/edit/CALL"
+    server.call("memory_write", path=path, summary="s", content="call Ann, then call Ben", agent=AGENT,
+                type="task", status="open", date="2027-01-31")
+
+    def update(revision, **changes):
+        return server.call("memory_update", path=path, expected_revision=revision, agent=AGENT, **changes)
+
+    def refuse(**changes):
+        return server.refusal("memory_update", path=path, expected_revision=1, agent=AGENT, **changes)
+
+    check("two passages", refuse(old_text="call", new_text="ask").startswith("TEXT_NOT_UNIQUE"))
+    check("no passage", refuse(old_text="write", new_text="ask").startswith("TEXT_NOT_FOUND"))
+    check("two edits", refuse(content="x", old_text="call", new_text="ask").startswith("INVALID_EDIT"))
+    check("half an edit", refuse(old_text="call Ann").startswith("INVALID_EDIT"))
+    check("no edit", refuse().startswith("INVALID_EDIT"))
+    update(1, old_text="call Ann", new_text="ask Ann")
+    done = update(2, status="done")
+    record = server.call("memory_read", path=path)
+    check("edited text", record["content"], "ask Ann, then call Ben")
+    check("state of the task", (done["status"], record["status"], record["date"]), ("done", "done", "2027-01-31"))
+
+
+def check_creation_race(setup):
+    arguments = {"path": "project/race/NOTE", "summary": "s", "agent": AGENT}
+    with setup.server("master-memory-unit") as one, setup.server("master-memory-unit") as two:
+        for number in range(20):
+            arguments["path"] = f"project/race/NOTE_{letters(number, 2).upper()}"
+            for server in (one, two):
+                call = {"name": "memory_write", "arguments": {**arguments, "content": str(server.process.pid)}}
+                server.send("tools/call", call)
+            results = [server.receive()["result"] for server in (one, two)]
+            check("one of two creators wins", sorted(result["isError"] for result in results), [False, True])
+            winner = (one, two)[results[0]["isError"]]
+            content = one.call("memory_read", path=arguments["path"])["content"]
+            check("the text of the winner stays", content, str(winner.process.pid))
+
+
+def check_graph(server):
+    write_note(server, "project/net/ALPHA", "see project/net/BETA and project/net/GONE")
+    write_note(server, "project/net/BETA", "axolotl capybara tamarin")
+    write_note(server, "project/net/GAMMA", "axolotl capybara tamarin marmoset")
+    text = server.call("memory_graph", namespace_filter="project/net")["graph"]
+    for expected in ("names 2", "named by 1", "alike 3 (", "missing: project/net/GONE, named by 1"):
+        check(f"graph list has {expected!r}:\n{text}", expected in text)
+    drawn = server.call("memory_graph", query="capybara", picture=True)["graph"]
+    check(f"signs in the picture:\n{drawn}", all(sign in drawn for sign in ("<", "o", "*", ">")))
+    check("width of the picture", max(map(len, drawn.splitlines())) <= 80)
+    check("ASCII only", drawn.isascii())
+    check("query and path", server.refusal("memory_graph", query="a", path="a/B").startswith("INVALID_GRAPH"))
+    check("unknown path", server.refusal("memory_graph", path="a/B"), "record not found: a/B")
+    check("whole store", server.call("memory_graph")["records"] > 5)
+
+
+def check_text(setup):
+    with setup.server("master-memory-unit", MMU_ANSWER="text") as server:
+        path = "project/text/NOTE"
+        server.answer("memory_write", path=path, summary="s", content="okapi", agent=AGENT)
+        updated = server.answer("memory_update", path=path, expected_revision=1, content="okapi two", agent=AGENT)
+        check("update as text", updated, f"updated {path} r2 token_estimate=3")
+        found = server.answer("memory_search", query="okapi")
+        check("search as text", found, f"## {path} r2\ns\nokapi two")
+        check("nothing found", server.answer("memory_search", query="qqqqq"), "(none)")
+        listed = server.answer("memory_list", namespace="project/text").splitlines()
+        check("list as text", listed[1].split("\t")[:3], ["name", "kind", "revision"])
+
+
+def check_daily(setup):
+    for name, count in DAILY_TOOL_COUNTS.items():
+        with setup.server(name, MMU_TOOLS="daily") as server:
+            check(f"daily tools of {name}", len(server.request("tools/list", {})["tools"]), count)
+            if name == "master-memory-unit":
+                check("hidden tool", server.call("memory_reindex", namespace="")["action"], "reindexed")
 
 
 def check_reads(setup):
@@ -329,6 +489,108 @@ def check_messages(setup):
         check("imc_stats", counts, [1, 1, 2, 2])
 
 
+def dashboard(server, agent, **more):
+    return server.call("imc_dashboard", agent=agent, room="shop", **more)
+
+
+def check_dashboard(setup):
+    with setup.server("master-memory-unit-imc") as server:
+        dashboard(server, "ann", task="totals")
+        dashboard(server, "ben", parent="ann")
+        server.call("imc_post", agent="ann", room="shop", text="hello")
+        note = server.call("imc_note", agent="ann", text="who checks the totals?")
+        check("first note", (note["id"], note["room"], note["state"]), ("n1", "shop", "open"))
+        view = dashboard(server, "ben")
+        check("unread", view["unread"], 2)
+        check("messages", [message["text"] for message in view["messages"]], ["hello", "opened n1"])
+        check("notes", [note["text"] for note in view["notes"]], ["who checks the totals?"])
+        check("agents", [agent["agent"] for agent in view["agents"]], ["ben", "ann"])
+        check("second look", dashboard(server, "ben")["unread"], 0)
+
+        server.call("imc_note", agent="ann", id="n1", state="doing")
+        refusal = server.refusal("imc_note", agent="ben", id="n1", state="doing")
+        check("a taken note", refusal, "NOTE_TAKEN: ann works on n1")
+        with setup.server("master-short-memory-unit") as short:
+            short.call("short_lock", resource="cart.rs", agent="ann", note="totals")
+        check("locks", [lock["resource"] for lock in dashboard(server, "ben")["locks"]], ["cart.rs"])
+
+        with setup.server("master-memory-unit-imc") as other:
+            refusal = other.refusal("imc_dashboard", agent="ann", room="shop")
+            check("a used name", refusal, "AGENT_NAME_TAKEN: use ann_2")
+        dashboard(server, "ann", status="LEFT")
+        check("after leaving", [agent["agent"] for agent in dashboard(server, "ben")["agents"]], ["ben"])
+        for bad in ({"agent": "agent:x"}, {"agent": "x", "room": "a b"}, {"agent": "x", "room": "dm"}):
+            check(f"{bad}", server.refusal("imc_dashboard", **bad).startswith("INVALID_"))
+
+
+def check_waiting(setup):
+    with setup.server("master-memory-unit-imc") as server:
+        dashboard(server, "waiter")
+        start = time.monotonic()
+        call = {"name": "imc_dashboard", "arguments": {"agent": "waiter", "room": "shop", "wait_seconds": 10}}
+        server.send("tools/call", call, number=7)
+        server.send("tools/call", {"name": "imc_stats", "arguments": {}}, number=8)
+        check("another call while one waits", server.receive()["id"], 8)
+        check("it answers at once", time.monotonic() - start < 0.4)
+        time.sleep(0.5)
+        with setup.server("master-memory-unit-imc") as other:
+            other.call("imc_post", agent="caller", room="shop", text="wake up")
+            answer = server.receive()
+            check("the waiting call answers", answer["id"], 7)
+            view = json.loads(answer["result"]["content"][0]["text"])
+            check("with the message", [message["text"] for message in view["messages"]], ["wake up"])
+            check("in time", time.monotonic() - start < 2)
+
+
+def check_old_board(setup, baseline):
+    with setup.server("master-memory-unit-imc") as server:
+        posted = server.call("imc_post", agent="ann", room="shop", text="for all versions")
+    with Server(baseline / "master-memory-unit-imc", setup.env()) as old:
+        messages = {message["id"]: message["text"] for message in old.call("imc_board")["messages"]}
+        check("a room on an old board", messages.get(posted["message_id"]), "for all versions")
+
+
+def check_crowd(setup, agent_count=4, message_count=40):
+    """Each agent has its own server. Everyone posts and reads at the same time."""
+    names = [f"crowd_{number}" for number in range(agent_count)]
+    received = {name: [] for name in names}
+    failures = []
+
+    def work(name):
+        try:
+            with setup.server("master-memory-unit-imc") as server:
+                def read():
+                    view = server.call("imc_dashboard", agent=name, room="crowd", limit=7)
+                    received[name] += [message["text"] for message in view["messages"]]
+                    return view["unread"]
+
+                read()
+                ready.wait()
+                for number in range(message_count):
+                    server.call("imc_post", agent=name, room="crowd", text=f"{name} {number}")
+                    if number % 3 == 0:
+                        read()
+                ready.wait()
+                while read():
+                    pass
+        except Exception as error:  # Reported in the main thread.
+            failures.append(error)
+            ready.abort()
+
+    ready = threading.Barrier(agent_count)
+    threads = [threading.Thread(target=work, args=[name]) for name in names]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    check("crowd", failures, [])
+    for name in names:
+        for other in names:
+            expected = [] if other == name else [f"{other} {number}" for number in range(message_count)]
+            found = [text for text in received[name] if text.startswith(other + " ")]
+            check(f"messages of {other} for {name}, each once and in order", found, expected)
+
+
 def check_redis_restart(setup):
     with setup.server("master-short-memory-unit") as short, setup.server("master-memory-unit-imc") as imc:
         calls = [(short, "short_stats"), (imc, "imc_stats")]
@@ -362,28 +624,46 @@ def check_programs(setup):
 
 
 def measure(program, env):
-    """Peak memory after the first search, times of the first and of 20 more searches in ms, bytes of a pack."""
-    def search():
+    """One row of numbers: memory in MB, times in ms, sizes in bytes."""
+    def timed(call, *arguments, **more):
         start = time.perf_counter()
-        server.call("memory_search", query=SEED_QUERY)
+        call(*arguments, **more)
         return (time.perf_counter() - start) * 1000
 
-    with Server(program, env) as server:
+    def median(numbers):
+        return sorted(numbers)[len(numbers) // 2]
+
+    with Server(program, env) as server, Server(program, env) as writer:
         server.request("initialize", {})
-        first = search()
+        writer.request("initialize", {})
+        first = timed(server.call, "memory_search", query=SEED_QUERY)
         peak = server.peak_megabytes()
-        warm = sum(search() for _ in range(20)) / 20
-        return peak, first, warm, len(server.answer("memory_context_pack", query=SEED_QUERY))
+        warm = median([timed(server.call, "memory_search", query=SEED_QUERY) for _ in range(20)])
+        listing = median([timed(server.call, "memory_list", namespace="project/p1") for _ in range(20)])
+        path = f"project/p1/NOTE_{letters(1, 4).upper()}"
+        content = server.call("memory_read", path=path)["content"]
+        written, updates, foreign = [], [], []
+        for revision in range(1, 12):
+            before = writer.written_bytes()
+            updates.append(timed(writer.call, "memory_update", path=path, expected_revision=revision,
+                                 content=content, agent=AGENT))
+            written.append(writer.written_bytes() - before)
+            foreign.append(timed(server.call, "memory_search", query=SEED_QUERY))
+        pack = len(server.answer("memory_context_pack", query=SEED_QUERY))
+        return peak, first, warm, median(foreign), listing, median(updates), median(written) / 1000, pack
 
 
 def print_numbers(setup, baseline, copy, records):
-    print(f"\n| Program, {records} records | Peak memory, MB | First search, ms | Warm search, ms | Context pack, bytes |")
-    print("|---|---:|---:|---:|---:|")
+    names = ["Peak memory, MB", "First search, ms", "Warm search, ms", "Search after a foreign write, ms",
+             "List of 55, ms", "Update, ms", "Written per update, KB", "Context pack, bytes"]
+    print(f"\n| Program, {records} records | {' | '.join(names)} |")
+    print("|---|" + "---:|" * len(names))
     rows = [("this version", setup.programs / "master-memory-unit", setup.env())]
     if baseline:
-        rows.append(("baseline", baseline, setup.env(copy)))
+        rows.append(("baseline", baseline / "master-memory-unit", setup.env(copy)))
     for label, program, env in rows:
-        print("| {} | {:.1f} | {:.1f} | {:.2f} | {} |".format(label, *measure(program, env)))
+        numbers = "{:.1f} | {:.1f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.1f} | {}".format(*measure(program, env))
+        print(f"| {label} | {numbers} |")
     sizes = []
     for name in TOOL_COUNTS:
         with setup.server(name) as server:
@@ -394,7 +674,7 @@ def print_numbers(setup, baseline, copy, records):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bin", type=pathlib.Path, required=True, help="folder with the four programs")
-    parser.add_argument("--baseline", type=pathlib.Path, help="older master-memory-unit, for the numbers")
+    parser.add_argument("--baseline", type=pathlib.Path, help="folder with older programs")
     parser.add_argument("--records", type=int, default=550)
     options = parser.parse_args()
 
@@ -409,18 +689,27 @@ def main():
         seed(setup, options.records)
         copy = folder / "baseline"
         shutil.copytree(setup.memory, copy)
-        print_numbers(setup, options.baseline, copy, options.records)
+        print_numbers(setup, options.baseline and options.baseline.resolve(), copy, options.records)
         print()
-        for step in (check_search, check_words, check_reads):
+        baseline = options.baseline and options.baseline.resolve()
+        for step in (check_search, check_change_log, check_words, check_reads, check_killed_writer,
+                     check_creation_race, check_text):
             step(setup)
             print("ok", step.__name__)
+        if baseline:
+            check_old_beside_new(setup, baseline)
+            print("ok check_old_beside_new")
         with setup.server("master-memory-unit") as server:
-            for step in (check_changes, check_agenda, check_duplicates):
+            for step in (check_changes, check_agenda, check_duplicates, check_edits, check_graph):
                 step(server)
                 print("ok", step.__name__)
-        for step in (check_short, check_locks, check_messages, check_redis_restart, check_programs):
+        for step in (check_short, check_locks, check_messages, check_dashboard, check_waiting, check_crowd,
+                     check_redis_restart, check_programs, check_daily):
             step(setup)
             print("ok", step.__name__)
+        if baseline and (baseline / "master-memory-unit-imc").is_file():
+            check_old_board(setup, baseline)
+            print("ok check_old_board")
     except CheckFailed as failure:
         sys.exit(f"FAILED {failure}")
     finally:

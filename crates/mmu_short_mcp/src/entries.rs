@@ -1,8 +1,12 @@
+use mmu_core::record::rfc3339_stale;
 use mmu_core::search::unique_terms;
 use mmu_core::{short_key, ShortEntry, ShortEntryType};
 use serde_json::{json, Value};
 
 use crate::{arg_str, ShortMcpHandler};
+
+/// `short_get` stores a new access time only when the stored one is older.
+const ACCESS_WRITE_SECONDS: i64 = 3600;
 
 impl ShortMcpHandler {
     pub(super) fn tool_short_put(&mut self, args: &Value) -> Result<Value, String> {
@@ -37,8 +41,13 @@ impl ShortMcpHandler {
             .get(&redis_key)?
             .ok_or_else(|| format!("no short-term entry at '{redis_key}'"))?;
 
-        entry.touch_access();
-        self.redis.put(&redis_key, &entry)?;
+        // The access time only needs the hour, so most reads do not write the entry again.
+        if rfc3339_stale(Some(&entry.last_access), ACCESS_WRITE_SECONDS) {
+            entry.touch_access();
+            self.redis.put(&redis_key, &entry)?;
+        } else if let Some(ttl_seconds) = entry.ttl_seconds {
+            self.redis.renew(&redis_key, ttl_seconds)?;
+        }
 
         Ok(json!({
             "redis_key": redis_key,

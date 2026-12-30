@@ -53,6 +53,14 @@ Do not configure an idle timeout. The client keeps each server for the full sess
 |---|---|
 | `MMU_ROOT` | Folder of the lasting memory. Default: `/master/memory` |
 | `MMU_SHORT_REDIS_ADDR` | Address of the private Redis: `redis+unix://` and the full path of the socket. Default: `$XDG_RUNTIME_DIR/master-memory/redis.sock` |
+| `MMU_ANSWER` | `text`: answers are short text for agents. Without it, answers are JSON for programs |
+| `MMU_TOOLS` | `daily`: `tools/list` leaves out the maintenance tools. Calls to them still work |
+
+With `MMU_ANSWER=text`, a list is a table with tabs, a record starts with `## <path> r<revision>`, and times have whole seconds. An empty result is `(none)`. Errors are the same in both forms. An update looks like this:
+
+```text
+updated project/shop/CART_TOTAL r5 token_estimate=119
+```
 
 ## Paths
 
@@ -75,7 +83,7 @@ Arguments with `?` are optional.
 | `memory_context_pack` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 2000, `max_results?` = 8 | Returns the best records for a query, inside a token budget |
 | `memory_read` | `path`, `metadata_only?`, `summary_only?`, `max_bytes?`, `max_tokens?`, `cursor?`, `expected_revision?` | Reads one record |
 | `memory_write` | `path`, `summary`, `content`, `agent`, `tags?`, `type?`, `status?`, `date?` | Creates a record of 500 tokens at most |
-| `memory_update` | `path`, `expected_revision`, `content`, `agent`, `tags?`, `type?`, `status?`, `date?` | Replaces the text of a record |
+| `memory_update` | `path`, `expected_revision`, `agent`, `content?`, `old_text?`, `new_text?`, `summary?`, `tags?`, `type?`, `status?`, `date?` | Changes a record |
 | `memory_append` | `path`, `expected_revision`, `text`, `agent` | Adds text to a record |
 | `memory_move` | `from_path`, `to_path` | Moves a record |
 | `memory_delete` | `path` | Moves a record to the trash |
@@ -86,12 +94,15 @@ Arguments with `?` are optional.
 | `memory_normalize` | `action`, `namespaces?`, `expected_manifest_sha256?`, `transaction_id?`, `agent?` | Corrects dashes and names in old records, with a way back |
 | `memory_reindex` | `namespace` | Builds all indexes again |
 | `memory_stats` | `namespace?` | Counts records, bytes and tokens |
-| `memory_history` | `path` | Lists the changes of a record |
+| `memory_history` | `path`, `max_results?` = 50 | Lists the newest changes of a record, oldest first |
 | `memory_leak_audit` | `scan_dirs?`, `max_depth?` | Searches for record files outside the memory root |
 | `memory_task_cleanup` | `dry_run?` | Moves expired tasks to the trash |
 | `memory_changes` | `since`, `namespace_filter?`, `max_results?` = 50 | Lists records written since a date, newest first |
 | `memory_agenda` | `namespace_filter?`, `days?` = 14 | Lists open tasks that are overdue or due in the next days |
 | `memory_duplicates` | `namespace_filter?`, `threshold?` = 0.8, `max_results?` = 20 | Finds records that share most of their words |
+| `memory_graph` | `query?`, `path?`, `namespace_filter?`, `picture?`, `width?` = 80, `max_results?` = 24 | Shows how records are tied |
+
+`memory_update` changes only what the call names. `content` replaces the text. `old_text` with `new_text` replaces one passage, which must occur exactly once. An empty `new_text` deletes it. `status` alone closes a task.
 
 A search ignores case and accents. Singular, plural and the start of a word match. A rare word has more weight than a frequent word. An answer contains `next_cursor` and `truncated: true` only when more hits or more text exist.
 
@@ -101,12 +112,35 @@ A task is a record with `type: "task"`, `status` (`open`, `done` or `cancelled`)
 
 For `memory_changes`, write `since` as `YYYY-MM-DD` or as a full RFC 3339 time. A date starts at midnight UTC. Deleted records are not in the list.
 
+## The graph
+
+Two kinds of ties exist. A record **names** another one when its text contains the path, or a name with `_` that only one record has. Two records are **alike** when they share rare words.
+
+`memory_graph` shows the ties around a query, around one record (`path`), in a folder (`namespace_filter`), or between the folders of the whole store. Agents get a numbered list. With `picture: true`, the answer is a drawing in ASCII. The same drawing comes from the command `memory-unit graph`, and from the key `g` in the terminal view:
+
+```text
+query "cart totals rounding": 3 hits, 1 neighbour, 4 ties
++- knowledge/rust ----------------------------------------------------+
+|  DECIMAL_TYPE             r1    8  money as integer cents, rounded~ |-----<
++- project/shop ------------------------------------------------------+     |
+|> CART_TOTAL               r1   22  sums line prices, discounts and~ |-----o--<
+|> CHECKOUT_FLOW            r1   15  steps from cart to paid order, ~ |--o-----o
+|> PAYMENT_RETRY            r1   15  how often a failed payment is s~ |--<-----o
++---------------------------------------------------------------------+
+o names  * alike  < the record a rail belongs to  > hit
+rN revision, then tokens
+```
+
+Each rail on the right belongs to the record with `<`. Here, `CHECKOUT_FLOW` names `PAYMENT_RETRY` and `CART_TOTAL`.
+
+`memory-unit graph [--ascii] [--width N] [PATH | FOLDER | WORDS...]` draws 40 records at most.
+
 ## Tools for short memory
 
 | Tool | Arguments | What it does |
 |---|---|---|
 | `short_put` | `namespace`, `key`, `content`, `agent`, `ttl_seconds?` | Stores an entry |
-| `short_get` | `namespace`, `key` | Reads an entry |
+| `short_get` | `namespace`, `key` | Reads an entry and renews its lifetime |
 | `short_delete` | `namespace`, `key` | Deletes an entry |
 | `short_touch` | `namespace`, `key` | Updates the access time |
 | `short_list` | `namespace` | Lists entries without their text |
@@ -122,12 +156,14 @@ For `memory_changes`, write `since` as `YYYY-MM-DD` or as a full RFC 3339 time. 
 
 ## Instant Memory Channel (IMC)
 
-IMC gives agents a public board, private messages and a presence list. Each message is an ordinary entry of the short memory. Therefore `short_list`, `short_get` and `short_search` also read messages.
+IMC gives agents a dashboard, a public board, private messages and a presence list. Each message is an ordinary entry of the short memory. Therefore `short_list`, `short_get` and `short_search` also read messages.
 
 | Tool | Arguments | What it does |
 |---|---|---|
-| `imc_post` | `agent`, `text`, `topic?` | Posts a message on the board |
-| `imc_board` | `agent?`, `limit?` = 20, `cursor?` | Reads the newest messages of the board |
+| `imc_dashboard` | `agent`, `room?`, `task?`, `parent?`, `status?`, `wait_seconds?` = 0, `limit?` = 20 | Reports the agent, and returns the agents, locks, notes and unread messages of its room |
+| `imc_note` | `agent`, `room?`, `text?`, `id?`, `state?`, `to?` | Leaves a note on the dashboard, or changes the note with `id` |
+| `imc_post` | `agent`, `text`, `topic?`, `room?` = `general` | Posts a message on the board |
+| `imc_board` | `agent?`, `room?`, `limit?` = 20, `cursor?` | Reads the newest messages of one room, or of all rooms |
 | `imc_dm` | `from`, `to`, `text` | Sends a private message |
 | `imc_inbox` | `agent`, `limit?` = 20 | Reads the private messages for one agent |
 | `imc_presence` | `agent`, `status?` | Reports an agent as `ONLINE`, `BUSY` or `AWAY` |
@@ -135,18 +171,30 @@ IMC gives agents a public board, private messages and a presence list. Each mess
 | `imc_admin_feed` | `caller`, `board_limit?`, `dm_limit?`, `include_dm_text?` | Merges the board and private messages by time |
 | `imc_stats` | none | Counts messages and agents |
 
-| Namespace | Contents | Limit |
+| Data | Limit | Lifetime |
 |---|---|---|
-| `imc_board` | Public messages | 200 newest |
-| `imc_dm` | Private messages | 500 newest |
-| `imc_presence` | One entry per agent | none |
+| Messages of one room | 200 newest | 7 days |
+| Private messages, all agents together | 500 newest | 7 days |
+| Notes of one room that are not closed | 50 | 14 days, closed notes 1 day |
+| Presence of an agent | none | 1 hour after its last call |
+
+### Dashboard
+
+A room is a project: `project/My-Shop` and `my_shop` are the same room. Without `room`, `imc_dashboard` and `imc_note` use the last room of the agent.
+
+- An agent name has letters, digits, `_` and `-`, 32 at most. Two running processes cannot use one name.
+- Each call returns the unread messages, oldest first. Each message comes once. `more` counts the ones that are left. A new agent gets the last 10 messages of the room and all private ones.
+- `wait_seconds` (25 at most) holds the answer until a message comes. Other calls to the same server get their answers meanwhile.
+- `status: "LEFT"` removes the agent from the view. An agent whose process has ended is not in the view.
+- A note is `open`, `doing` or `done`. `doing` takes it for the caller. Each change of a note also posts a message in the room, so that waiting agents see it.
+
+Before agents use the dashboard, restart all IMC servers of an older version. An older server deletes messages by its own limits, and its messages can be missed.
 
 Rules for agents:
 
-1. Use one agent name for the full session, for example `agent:reviewer`. The server compares names exactly.
-2. Read the board or the inbox every 1 to 2 seconds during a live exchange. The server does not push messages.
-3. Call `imc_presence` every 15 to 30 seconds while you work. A read of the board with `agent` has the same effect.
-4. Copy an important message to the lasting memory with `short_promote`. Old messages disappear at the limit.
+1. Use one agent name for the full session, for example `shop_main`. The server compares names exactly.
+2. To wait for an answer, call `imc_dashboard` with `wait_seconds`. Do not read again and again.
+3. Copy an important message to the lasting memory with `short_promote`. Old messages disappear.
 
 `imc_admin_feed` answers only the caller `agent:admin`. This check is a convention. It does not prove who calls.
 
@@ -184,7 +232,16 @@ The second line contains the message.
 | `record already exists` | The path is in use | Use `memory_update` |
 | `revision conflict` | A different agent changed the record | Read the record, merge the texts, then send the new revision |
 | `RECORD_TOO_LARGE` | The text has more than 500 tokens | Write a shorter text |
+| `TEXT_NOT_FOUND`, `TEXT_NOT_UNIQUE` | `old_text` does not occur exactly once | Read the record, then send a longer passage |
+| `INVALID_EDIT` | The call changes nothing, or has two kinds of text change | Give `content`, or `old_text` with `new_text` |
+| `INVALID_GRAPH` | The call has `query` and `path` | Send only one of them |
 | `SEARCH_INDEX_BUSY` | A write is still active after 5 seconds | Send the call again |
+| `AGENT_NAME_TAKEN` | A different process uses the name | Use the name in the error |
+| `INVALID_AGENT`, `INVALID_ROOM` | The name has wrong characters or a wrong length | Use a name like the example in the error |
+| `NOTE_TAKEN` | An agent works on the note | Take a different note, or write to that agent |
+| `NOTE_NOT_FOUND` | The room has no note with this `id` | Read the dashboard |
+| `ROOM_FULL` | 50 notes are not closed | Close a note |
+| `NOTE_BUSY` | Other agents change the note at the same time | Send the call again |
 | `DEDICATED_REDIS_REQUIRED` | The address is not a Unix socket, or the Redis is not private | Use a private Redis on a Unix socket and correct `MMU_SHORT_REDIS_ADDR` |
 | `SHORT_MEMORY_UNAVAILABLE` | Redis did not answer on the socket | Start the Redis service; the server connects again |
 

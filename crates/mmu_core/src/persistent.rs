@@ -1,5 +1,8 @@
+pub(crate) mod change_log;
+pub mod editing;
 pub mod journal;
 pub mod locks;
+pub mod owner;
 
 mod files;
 mod generation;
@@ -8,15 +11,14 @@ mod snapshots;
 mod tests;
 mod trash;
 
-pub use self::files::{atomic_write_bytes, FileMetadata};
+use self::change_log::Change;
+pub use self::files::{atomic_write_bytes, atomic_write_derived, FileMetadata};
 use self::files::{atomic_write_bytes_with_metadata, enforce_dir_permissions, DIR_MODE};
-use self::generation::{search_visible_path, SearchMutationToken, SearchProjection};
-use self::journal::{append_journal_entry, JournalEntry};
+use self::generation::{is_same_for_search, search_visible_path, SearchMutationToken};
 use self::locks::RecordLock;
 use crate::paths::{canonicalize_memory_path, confine_to_root, validate_relative_path, PathError};
 use crate::record::{
-    estimate_tokens, normalize_tags, validate_task_fields, MemoryRecord, RecordError,
-    MAX_RECORD_TOKENS,
+    estimate_tokens, validate_task_fields, MemoryRecord, RecordError, MAX_RECORD_TOKENS,
 };
 use crate::validation::{validate_record_fields, ValidationError};
 use sha2::{Digest, Sha256};
@@ -70,6 +72,8 @@ pub enum StoreError {
     RecordTooLarge { tokens: u64 },
     #[error("{0}")]
     InvalidTask(String),
+    #[error("{0}")]
+    InvalidEdit(String),
 }
 
 /// Minimum age of LAST_READ before a read rewrites the read receipt.
@@ -137,6 +141,11 @@ fn apply_task_update(record: &mut MemoryRecord, task: TaskUpdate) -> Result<(), 
         }
     }
     Ok(())
+}
+
+/// The record in a file. `None` when the file is missing or damaged.
+fn read_parsed(full: &Path) -> Option<MemoryRecord> {
+    MemoryRecord::parse(&fs::read_to_string(full).ok()?).ok()
 }
 
 pub const TRASH_NAMESPACE: &str = "trash";
@@ -350,6 +359,17 @@ impl MemoryStore {
     /// boundary. The serialized envelope is never allowed to claim a
     /// different location than the relative path argument.
     pub fn write_record_atomic(&self, rel: &Path, record: &MemoryRecord) -> Result<(), StoreError> {
+        let previous = read_parsed(&self.record_path_for_read(rel)?);
+        self.replace_record(rel, record, previous.as_ref())
+    }
+
+    /// `previous` is the record that the file holds now, `None` for a new file.
+    fn replace_record(
+        &self,
+        rel: &Path,
+        record: &MemoryRecord,
+        previous: Option<&MemoryRecord>,
+    ) -> Result<(), StoreError> {
         let relative = rel.to_string_lossy();
         if record.path != relative {
             return Err(StoreError::SnapshotPathMismatch {
@@ -360,15 +380,11 @@ impl MemoryStore {
         validate_record_fields(&record.path, &record.summary, &record.content).map_err(Box::new)?;
         check_record_size(rel, &record.content)?;
         let full = self.confined_record_path(rel)?;
-        let previous_projection = fs::read_to_string(&full)
-            .ok()
-            .and_then(|raw| MemoryRecord::parse(&raw).ok())
-            .map(|previous| SearchProjection::from(&previous));
-        let next_projection = SearchProjection::from(record);
-        let mutation = (search_visible_path(rel)
-            && previous_projection.as_ref() != Some(&next_projection))
-        .then(|| SearchMutationToken::create(self, &relative))
-        .transpose()?;
+        let is_visible_change = search_visible_path(rel)
+            && !previous.is_some_and(|previous| is_same_for_search(previous, record));
+        let mutation = is_visible_change
+            .then(|| SearchMutationToken::create(self, &relative))
+            .transpose()?;
         let dir = full.parent().ok_or_else(|| {
             StoreError::Io(io::Error::new(io::ErrorKind::InvalidInput, "no parent dir"))
         })?;
@@ -376,108 +392,11 @@ impl MemoryStore {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("RECORD");
-        let expected_metadata = fs::symlink_metadata(&full)
-            .ok()
-            .map(|metadata| FileMetadata::from_metadata(&metadata));
-        atomic_write_bytes_with_metadata(
-            dir,
-            filename,
-            record.serialize().as_bytes(),
-            expected_metadata,
-            true,
-        )?;
+        // Keeps mode and owner of the present file.
+        atomic_write_bytes_with_metadata(dir, filename, record.serialize().as_bytes(), None, true)?;
         if let Some(mutation) = mutation {
-            mutation.commit()?;
+            mutation.commit(&[Change::Put(record)])?;
         }
         Ok(())
-    }
-
-    /// Applies an optimistic-concurrency write: fails with a conflict if the
-    /// on-disk revision no longer matches `expected_revision`. Holds a
-    /// narrow per-record lock across the read-check-write sequence so two
-    /// concurrent writers cannot both pass the revision check before either
-    /// has written (closing the TOCTOU gap optimistic concurrency alone
-    /// leaves open), and appends a semantic audit journal entry recording
-    /// the outcome.
-    /// Applies an optimistic-concurrency write while optionally replacing the
-    /// record tags. The legacy entry point below delegates with no replacement
-    /// so callers that do not supply tags preserve the existing values.
-    pub fn write_with_expected_revision(
-        &self,
-        rel: &Path,
-        expected_revision: u32,
-        new_content: String,
-        agent: &str,
-    ) -> Result<MemoryRecord, StoreError> {
-        self.write_with_expected_revision_and_tags(
-            rel,
-            expected_revision,
-            new_content,
-            agent,
-            None,
-            None,
-        )
-    }
-
-    pub fn write_with_expected_revision_and_tags(
-        &self,
-        rel: &Path,
-        expected_revision: u32,
-        new_content: String,
-        agent: &str,
-        replacement_tags: Option<String>,
-        task: Option<TaskUpdate>,
-    ) -> Result<MemoryRecord, StoreError> {
-        let rel_str = rel.to_string_lossy().to_string();
-        let _guard = RecordLock::acquire(self, &rel_str)?;
-
-        let mut record = self.read_record(rel)?;
-        let old_revision = record.revision;
-        let old_hash: String = record.content_sha256.chars().take(12).collect();
-
-        if record.revision != expected_revision {
-            let _ = append_journal_entry(
-                self,
-                &JournalEntry {
-                    operation: "WRITE".to_string(),
-                    agent: agent.to_string(),
-                    path: rel_str.clone(),
-                    old_revision: Some(old_revision),
-                    old_hash_prefix: old_hash,
-                    new_revision: None,
-                    new_hash_prefix: String::new(),
-                    result: "REVISION_CONFLICT".to_string(),
-                },
-            );
-            return Err(StoreError::RevisionConflict {
-                expected: expected_revision,
-                actual: record.revision,
-            });
-        }
-        if let Some(raw_tags) = replacement_tags {
-            record.tags = normalize_tags(&raw_tags);
-        }
-        if let Some(task) = task {
-            apply_task_update(&mut record, task)?;
-        }
-        record.apply_write(new_content, agent);
-        self.write_record_atomic(rel, &record)?;
-
-        let new_hash: String = record.content_sha256.chars().take(12).collect();
-        let _ = append_journal_entry(
-            self,
-            &JournalEntry {
-                operation: "WRITE".to_string(),
-                agent: agent.to_string(),
-                path: rel_str,
-                old_revision: Some(old_revision),
-                old_hash_prefix: old_hash,
-                new_revision: Some(record.revision),
-                new_hash_prefix: new_hash,
-                result: "OK".to_string(),
-            },
-        );
-
-        Ok(record)
     }
 }

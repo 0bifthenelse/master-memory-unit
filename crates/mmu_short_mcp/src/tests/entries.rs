@@ -45,19 +45,6 @@ fn delete_removes_entry() {
     assert_eq!(get_result["isError"], true);
 }
 #[test]
-fn touch_updates_last_access_without_changing_content() {
-    let (mut handler, _server, _memory_root) = temp_handler();
-    let put_call = json!({
-        "name": "short_put",
-        "arguments": {"namespace": "ns1", "key": "k1", "content": "v", "agent": "agent:test"}
-    });
-    handler.handle_request("tools/call", &put_call).unwrap();
-
-    let touch_call = json!({"name": "short_touch", "arguments": {"namespace": "ns1", "key": "k1"}});
-    let touch_result = handler.handle_request("tools/call", &touch_call).unwrap();
-    assert_eq!(touch_result["isError"], false);
-}
-#[test]
 fn list_returns_compact_metadata_not_full_content() {
     let (mut handler, _server, _memory_root) = temp_handler();
     for i in 0..3 {

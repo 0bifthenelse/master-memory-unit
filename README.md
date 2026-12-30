@@ -39,7 +39,7 @@ memory-unit ask "find deploy"
 
 ## Use
 
-Tell your agent "Remember that port 8080 is taken", or ask "What changed since Monday?". The agent selects one of 44 tools. These do the daily work:
+Tell your agent "Remember that port 8080 is taken", or ask "What changed since Monday?". The agent selects one of 47 tools. These do the daily work:
 
 | To do this | The agent calls |
 |---|---|
@@ -48,10 +48,27 @@ Tell your agent "Remember that port 8080 is taken", or ask "What changed since M
 | Load all facts about a project | `memory_context_pack` |
 | See what changed since a date | `memory_changes` |
 | See open tasks | `memory_agenda` |
+| See how facts belong together | `memory_graph` |
 | Reserve a file, so that two agents do not edit it | `short_lock` |
-| Send a message to another agent | `imc_dm` |
+| See what the other agents do, and leave them a note | `imc_dashboard`, `imc_note` |
 
 The [skill for agents](skills/master-memory-unit/SKILL.md) explains when to save a fact and when to search. The [tool guide](docs/mcp-guide.md) lists all tools.
+
+See your memory as a graph, in the terminal:
+
+```text
+$ memory-unit graph cart totals rounding
+query "cart totals rounding": 3 hits, 1 neighbour, 4 ties
++- knowledge/rust ----------------------------------------------------+
+|  DECIMAL_TYPE             r1    8  money as integer cents, rounded~ |-----<
++- project/shop ------------------------------------------------------+     |
+|> CART_TOTAL               r1   22  sums line prices, discounts and~ |-----o--<
+|> CHECKOUT_FLOW            r1   15  steps from cart to paid order, ~ |--o-----o
+|> PAYMENT_RETRY            r1   15  how often a failed payment is s~ |--<-----o
++---------------------------------------------------------------------+
+```
+
+A rail ties a record (`<`) to the records that name it (`o`) or are similar (`*`). `memory-unit` alone opens the full view: press `g` for the graph.
 
 ## Programs
 
@@ -59,7 +76,7 @@ The [skill for agents](skills/master-memory-unit/SKILL.md) explains when to save
 |---|---|---|
 | `master-memory-unit` | Facts and tasks that last | no |
 | `master-short-memory-unit` | Notes for the current work, and locks | yes |
-| `master-memory-unit-imc` | Messages between agents | yes |
+| `master-memory-unit-imc` | Dashboard, notes and messages for agents | yes |
 | `memory-unit` | Your own view of the memory, in the terminal | no |
 
 For the two servers with Redis, install Redis or Valkey. Then run `./install.sh --with-redis`.

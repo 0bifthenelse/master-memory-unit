@@ -3,6 +3,7 @@ use redis::{Commands, RedisError};
 
 pub mod dedicated;
 pub mod locks;
+mod stamped;
 
 pub const KEY_VERSION: &str = "V1";
 
@@ -285,6 +286,26 @@ impl ShortMemoryClient {
         Ok(removed > 0)
     }
 
+    /// Deletes all `keys` in one command.
+    pub fn delete_many(&mut self, keys: &[String]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        self.run(|connection| redis::cmd("DEL").arg(keys).query::<i64>(connection))?;
+        Ok(())
+    }
+
+    /// Starts the lifetime of `redis_key` again without writing its value.
+    pub fn renew(&mut self, redis_key: &str, ttl_seconds: u64) -> Result<(), String> {
+        self.run(|connection| {
+            redis::cmd("EXPIRE")
+                .arg(redis_key)
+                .arg(ttl_seconds)
+                .query::<i64>(connection)
+        })?;
+        Ok(())
+    }
+
     /// Reads raw values for `keys` in batches of 256; missing keys are skipped.
     pub fn get_many(&mut self, keys: &[String]) -> Result<Vec<(String, String)>, String> {
         let mut pairs = Vec::with_capacity(keys.len());
@@ -309,6 +330,9 @@ impl ShortMemoryClient {
         keep_count: usize,
     ) -> Result<Vec<String>, String> {
         let keys = self.scan_keys(pattern)?;
+        if keys.len() <= keep_count {
+            return Ok(Vec::new());
+        }
         let pairs = self.get_many(&keys)?;
 
         let mut dated: Vec<(String, String)> = Vec::with_capacity(pairs.len());
@@ -325,14 +349,7 @@ impl ShortMemoryClient {
             .take(removable)
             .map(|(key, _)| key)
             .collect();
-        if !removed.is_empty() {
-            self.run(|connection| -> redis::RedisResult<()> {
-                let _: i64 = redis::cmd("DEL")
-                    .arg(removed.as_slice())
-                    .query(connection)?;
-                Ok(())
-            })?;
-        }
+        self.delete_many(&removed)?;
         Ok(removed)
     }
 

@@ -1,6 +1,21 @@
 //! Tool descriptions returned by `tools/list`.
 use serde_json::{json, Value};
 
+/// Left out of `tools/list` with `MMU_TOOLS=daily`.
+pub(crate) const MAINTENANCE_TOOLS: &[&str] = &[
+    "memory_initialize",
+    "memory_get_index",
+    "memory_purge",
+    "memory_prune_empty",
+    "memory_validate",
+    "memory_normalize",
+    "memory_reindex",
+    "memory_stats",
+    "memory_history",
+    "memory_leak_audit",
+    "memory_task_cleanup",
+];
+
 impl crate::McpHandler {
     pub(crate) fn tool_defs(&self) -> Vec<Value> {
         vec![
@@ -113,20 +128,23 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_update",
-                "description": "Replaces the text of a record. Fails when expected_revision is not current. type, status and date change a task.",
+                "description": "Changes a record: content replaces the text, old_text and new_text replace one passage. summary, tags, type, status and date also work alone. Fails when expected_revision is not current.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string"},
                         "expected_revision": {"type": "integer"},
                         "content": {"type": "string"},
+                        "old_text": {"type": "string", "description": "Must occur exactly once"},
+                        "new_text": {"type": "string", "description": "Empty deletes old_text"},
+                        "summary": {"type": "string"},
                         "tags": {"type": "array", "items": {"type": "string"}},
                         "agent": {"type": "string"},
                         "type": {"type": "string", "enum": ["memory", "task"]},
                         "status": {"type": "string", "enum": ["open", "done", "cancelled"]},
                         "date": {"type": "string", "description": "YYYY-MM-DD due or review date"}
                     },
-                    "required": ["path", "expected_revision", "content", "agent"]
+                    "required": ["path", "expected_revision", "agent"]
                 }
             }),
             json!({
@@ -237,11 +255,12 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_history",
-                "description": "Lists the journaled changes of a record, oldest first.",
+                "description": "Lists the newest journaled changes of a record, oldest first.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "path": {"type": "string"}
+                        "path": {"type": "string"},
+                        "max_results": {"type": "integer", "default": 50}
                     },
                     "required": ["path"]
                 }
@@ -300,6 +319,21 @@ impl crate::McpHandler {
                         "namespace_filter": {"type": "string"},
                         "threshold": {"type": "number", "default": 0.8, "minimum": 0.5, "maximum": 1.0},
                         "max_results": {"type": "integer", "default": 20}
+                    }
+                }
+            }),
+            json!({
+                "name": "memory_graph",
+                "description": "Shows how records are tied: which names which, and which share rare words. For a query, one record, a folder or the whole store. picture draws it in ASCII for people.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "path": {"type": "string"},
+                        "namespace_filter": {"type": "string"},
+                        "picture": {"type": "boolean", "default": false},
+                        "width": {"type": "integer", "default": 80, "minimum": 28, "maximum": 200},
+                        "max_results": {"type": "integer", "default": 24, "minimum": 2, "maximum": 60}
                     }
                 }
             }),

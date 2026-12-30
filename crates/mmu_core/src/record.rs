@@ -492,9 +492,4 @@ mod tests {
             Err(RecordError::MissingField("LAST_READ"))
         );
     }
-
-    #[test]
-    fn fixed_width_revision_is_zero_padded() {
-        assert_eq!(fixed_width_revision(7), "00000007");
-    }
 }

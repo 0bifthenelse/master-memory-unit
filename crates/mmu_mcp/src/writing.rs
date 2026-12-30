@@ -1,10 +1,9 @@
-//! Record writes, appends, updates and incremental index maintenance.
+//! `memory_write`, `memory_append` and `memory_update`.
 use crate::arguments::arg_str;
 use crate::tasks::task_args;
-use mmu_core::search::cache::search_visible;
 use mmu_core::{
-    normalize_record_input, normalize_tags, update_index_for_record, MemoryRecord,
-    NormalizedRecordInput,
+    normalize_record_input, normalize_tags, update_indexes, ContentEdit, EditedRecord,
+    MemoryRecord, NormalizedRecordInput, RecordEdit, StoreError,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -17,15 +16,44 @@ fn normalization_json(normalized: &NormalizedRecordInput) -> Value {
         "protected_token_count": normalized.protected_token_count,
     })
 }
-struct RevisionedWrite {
-    path: String,
-    expected_revision: u32,
-    new_content: String,
-    normalized: NormalizedRecordInput,
-    agent: String,
-    action: &'static str,
-    replacement_tags: Option<String>,
-    task: Option<mmu_core::persistent::TaskUpdate>,
+fn normalized_answer(record: &MemoryRecord, normalized: &NormalizedRecordInput) -> Value {
+    json!({
+        "path": record.path,
+        "revision": record.revision,
+        "content_sha256": record.content_sha256,
+        "token_estimate": record.token_estimate,
+        "type": record.record_type,
+        "normalization": normalization_json(normalized),
+    })
+}
+
+fn expected_revision(args: &Value) -> Result<u32, String> {
+    args.get("expected_revision")
+        .and_then(Value::as_u64)
+        .and_then(|revision| u32::try_from(revision).ok())
+        .ok_or_else(|| "missing required argument 'expected_revision'".to_string())
+}
+
+fn optional_str<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value)),
+        Some(_) => Err(format!("argument '{key}' must be a string")),
+    }
+}
+
+/// The text change that `content`, `old_text` and `new_text` ask for.
+fn content_edit(args: &Value) -> Result<ContentEdit<'_>, String> {
+    match (
+        optional_str(args, "content")?,
+        optional_str(args, "old_text")?,
+        optional_str(args, "new_text")?,
+    ) {
+        (None, None, None) => Ok(ContentEdit::Keep),
+        (Some(content), None, None) => Ok(ContentEdit::Replace(content)),
+        (None, Some(old), Some(new)) => Ok(ContentEdit::Exchange { old, new }),
+        _ => Err("INVALID_EDIT: give content, or old_text with new_text".to_string()),
+    }
 }
 
 impl crate::McpHandler {
@@ -74,12 +102,6 @@ impl crate::McpHandler {
         let normalized =
             normalize_record_input(&path, &summary, &content).map_err(|e| e.to_string())?;
 
-        if self.store.read_record(Path::new(&path)).is_ok() {
-            return Err(format!(
-                "record already exists at '{path}', use memory_update"
-            ));
-        }
-
         let mut record = MemoryRecord::new(
             path.clone(),
             agent,
@@ -90,72 +112,44 @@ impl crate::McpHandler {
         record.record_type = record_type.to_string();
         record.status = status;
         record.date = date;
-        let g_before = self.search_generation_now();
         self.store
-            .write_record_atomic(Path::new(&path), &record)
-            .map_err(|e| e.to_string())?;
+            .create_record(Path::new(&path), &record)
+            .map_err(|error| match error {
+                StoreError::AlreadyExists(_) => {
+                    format!("record already exists at '{path}', use memory_update")
+                }
+                other => other.to_string(),
+            })?;
+        self.after_mutation(&[Path::new(&path)])?;
 
-        self.after_mutation(
-            g_before,
-            &[&path],
-            vec![(path.clone(), Some(record.clone()))],
-            None,
-        )?;
-
-        Ok(json!({
-            "path": record.path,
-            "revision": record.revision,
-            "content_sha256": record.content_sha256,
-            "token_estimate": record.token_estimate,
-            "type": record.record_type,
-            "normalization": normalization_json(&normalized),
-            "action": "created",
-        }))
+        let mut answer = normalized_answer(&record, &normalized);
+        answer["action"] = json!("created");
+        Ok(answer)
     }
 
-    fn apply_revisioned_write(&mut self, params: RevisionedWrite) -> Result<Value, String> {
-        let RevisionedWrite {
-            path,
-            expected_revision,
-            new_content,
-            normalized,
-            agent,
-            action,
-            replacement_tags,
-            task,
-        } = params;
-        let g_before = self.search_generation_now();
-        match self.store.write_with_expected_revision_and_tags(
-            Path::new(&path),
-            expected_revision,
-            new_content,
-            &agent,
-            replacement_tags,
-            task,
-        ) {
-            Ok(record) => {
-                self.after_mutation(
-                    g_before,
-                    &[&path],
-                    vec![(path.clone(), Some(record.clone()))],
-                    None,
-                )?;
-                Ok(json!({
-                    "path": record.path,
-                    "revision": record.revision,
-                    "content_sha256": record.content_sha256,
-                    "token_estimate": record.token_estimate,
-                    "type": record.record_type,
-                    "status": record.status,
-                    "date": record.date,
-                    "normalization": normalization_json(&normalized),
-                    "action": action,
-                }))
+    fn apply_edit(
+        &mut self,
+        args: &Value,
+        edit: RecordEdit<'_>,
+        action: &str,
+    ) -> Result<Value, String> {
+        let path = arg_str(args, "path")?;
+        let agent = arg_str(args, "agent")?;
+        let expected = expected_revision(args)?;
+        let rel = Path::new(&path);
+        match self.store.edit_record(rel, expected, edit, &agent) {
+            Ok(EditedRecord { record, normalized }) => {
+                self.after_mutation(&[rel])?;
+                let mut answer = normalized_answer(&record, &normalized);
+                answer["status"] = json!(record.status);
+                answer["date"] = json!(record.date);
+                answer["action"] = json!(action);
+                Ok(answer)
             }
-            Err(mmu_core::StoreError::RevisionConflict { expected, actual }) => {
+            Err(StoreError::RevisionConflict { expected, actual }) => {
                 let current_hash = self
                     .store
-                    .read_record(Path::new(&path))
+                    .read_record(rel)
                     .map(|r| r.content_sha256)
                     .unwrap_or_default();
                 Err(format!(
@@ -167,98 +161,43 @@ impl crate::McpHandler {
     }
 
     pub(crate) fn tool_memory_append(&mut self, args: &Value) -> Result<Value, String> {
-        let path = arg_str(args, "path")?;
-        self.check_not_reserved(&path)?;
+        self.check_not_reserved(&arg_str(args, "path")?)?;
         let text = arg_str(args, "text")?;
-        let agent = arg_str(args, "agent")?;
-        let expected_revision =
-            args.get("expected_revision")
-                .and_then(Value::as_u64)
-                .ok_or("missing required argument 'expected_revision'")? as u32;
-
-        let current = self
-            .store
-            .read_record(Path::new(&path))
-            .map_err(|e| e.to_string())?;
-        let new_content = format!("{}{}", current.content, text);
-        mmu_core::persistent::check_record_size(Path::new(&path), &new_content)
-            .map_err(|e| e.to_string())?;
-        let normalized = normalize_record_input(&path, &current.summary, &new_content)
-            .map_err(|e| e.to_string())?;
-
-        self.apply_revisioned_write(RevisionedWrite {
-            path,
-            expected_revision,
-            new_content: normalized.content.clone(),
-            normalized,
-            agent,
-            action: "appended",
-            replacement_tags: None,
-            task: None,
-        })
+        let edit = RecordEdit {
+            content: ContentEdit::Append(&text),
+            ..RecordEdit::default()
+        };
+        self.apply_edit(args, edit, "appended")
     }
 
     pub(crate) fn tool_memory_update(&mut self, args: &Value) -> Result<Value, String> {
-        let path = arg_str(args, "path")?;
-        self.check_not_reserved(&path)?;
-        let content = arg_str(args, "content")?;
-        let agent = arg_str(args, "agent")?;
-        let expected_revision =
-            args.get("expected_revision")
-                .and_then(Value::as_u64)
-                .ok_or("missing required argument 'expected_revision'")? as u32;
-        let replacement_tags = args
-            .get("tags")
-            .map(|value| {
-                let values = value
-                    .as_array()
-                    .ok_or("argument 'tags' must be an array".to_string())?;
-                Ok::<String, String>(
-                    values
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(","),
-                )
-            })
-            .transpose()?;
-        let task = task_args(args)?;
-        let current = self
-            .store
-            .read_record(Path::new(&path))
-            .map_err(|e| e.to_string())?;
-        let normalized =
-            normalize_record_input(&path, &current.summary, &content).map_err(|e| e.to_string())?;
-
-        self.apply_revisioned_write(RevisionedWrite {
-            path,
-            expected_revision,
-            new_content: normalized.content.clone(),
-            normalized,
-            agent,
-            action: "updated",
-            replacement_tags,
-            task,
-        })
+        self.check_not_reserved(&arg_str(args, "path")?)?;
+        let tags = match args.get("tags") {
+            None | Some(Value::Null) => None,
+            Some(value) => {
+                let values = value.as_array().ok_or("argument 'tags' must be an array")?;
+                let tags: Vec<&str> = values.iter().filter_map(Value::as_str).collect();
+                Some(tags.join(","))
+            }
+        };
+        let edit = RecordEdit {
+            content: content_edit(args)?,
+            summary: optional_str(args, "summary")?,
+            tags,
+            task: task_args(args)?,
+        };
+        if matches!(edit.content, ContentEdit::Keep)
+            && edit.summary.is_none()
+            && edit.tags.is_none()
+            && edit.task.is_none()
+        {
+            return Err("INVALID_EDIT: nothing to change".to_string());
+        }
+        self.apply_edit(args, edit, "updated")
     }
 
-    /// Incrementally refreshes INDEX files for `index_paths` and applies the
-    /// search delta. `expected_bumps` defaults to one generation advance when
-    /// any change is search-visible.
-    pub(crate) fn after_mutation(
-        &mut self,
-        g_before: u64,
-        index_paths: &[&str],
-        changes: Vec<(String, Option<MemoryRecord>)>,
-        expected_bumps: Option<u64>,
-    ) -> Result<(), String> {
-        for path in index_paths {
-            update_index_for_record(&self.store, Path::new(path)).map_err(|e| e.to_string())?;
-        }
-        let expected = expected_bumps
-            .unwrap_or_else(|| u64::from(index_paths.iter().any(|path| search_visible(path))));
-        self.search
-            .apply_changes(&self.store, g_before, expected, changes);
-        Ok(())
+    /// Refreshes the INDEX files above changed records. The search index learns the change from the change log.
+    pub(crate) fn after_mutation(&self, paths: &[&Path]) -> Result<(), String> {
+        update_indexes(&self.store, paths).map_err(|e| e.to_string())
     }
 }

@@ -16,10 +16,6 @@ fn add_task_fields(row: &mut Value, meta: &PathMeta) {
 }
 
 impl crate::McpHandler {
-    pub(crate) fn search_generation_now(&self) -> u64 {
-        self.store.search_generation().unwrap_or(u64::MAX)
-    }
-
     pub(crate) fn tool_memory_search(&mut self, args: &Value) -> Result<Value, String> {
         let query = arg_str(args, "query")?;
         let tag_filter = args.get("tag_filter").and_then(Value::as_str);
@@ -63,8 +59,8 @@ impl crate::McpHandler {
         let mut answer = json!({
             "index_generation": index_generation,
             "index_source": index_source,
-            "hits": hits,
         });
+        answer["hits"] = Value::Array(hits);
         if let Some(next_cursor) = results.next_cursor {
             answer["next_cursor"] = json!(next_cursor);
             answer["truncated"] = json!(true);
@@ -112,9 +108,8 @@ impl crate::McpHandler {
                 row
             })
             .collect();
-        Ok(json!({
-            "estimated_tokens": pack.estimated_tokens,
-            "chunks": chunks,
-        }))
+        let mut answer = json!({"estimated_tokens": pack.estimated_tokens});
+        answer["chunks"] = Value::Array(chunks);
+        Ok(answer)
     }
 }

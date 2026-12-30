@@ -54,11 +54,14 @@ fn unknown_method_returns_json_rpc_error() {
 fn newline_delimited_jsonrpc_framing_round_trips() {
     let (mut handler, dir) = temp_handler();
     let request = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
-    let response = mmu_core::rpc::answer_line(&request.to_string(), &mut |method, params| {
-        handler.handle_request(method, params)
-    })
+    let mut response = Vec::new();
+    mmu_core::rpc::answer_line(
+        &request.to_string(),
+        &mut response,
+        &mut |method, params| handler.handle_request(method, params),
+    )
     .unwrap();
-    let parsed: Value = serde_json::from_str(&response).unwrap();
+    let parsed: Value = serde_json::from_slice(&response).unwrap();
     assert_eq!(parsed["id"], 1);
     assert_eq!(parsed["result"]["serverInfo"]["name"], SERVER_NAME);
     std::fs::remove_dir_all(&dir).ok();
@@ -67,11 +70,14 @@ fn newline_delimited_jsonrpc_framing_round_trips() {
 fn notification_without_id_produces_no_response() {
     let (mut handler, dir) = temp_handler();
     let notification = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-    assert!(
-        mmu_core::rpc::answer_line(&notification.to_string(), &mut |method, params| handler
-            .handle_request(method, params))
-        .is_none()
-    );
+    let mut response = Vec::new();
+    mmu_core::rpc::answer_line(
+        &notification.to_string(),
+        &mut response,
+        &mut |method, params| handler.handle_request(method, params),
+    )
+    .unwrap();
+    assert!(response.is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
 #[test]

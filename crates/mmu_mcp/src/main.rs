@@ -3,13 +3,16 @@ mod activity_events;
 mod arguments;
 mod changes;
 mod duplicates;
+mod graphing;
 mod last_read;
+mod listing;
 mod maintenance;
 mod moving;
 mod normalizing;
 mod reading;
 mod searching;
 mod tasks;
+mod text_layouts;
 mod tool_defs;
 mod writing;
 
@@ -19,8 +22,11 @@ mod tests;
 use crate::activity_events::activity_for_start;
 use crate::arguments::canonicalize_path_args;
 use crate::last_read::LastReadTracker;
+use crate::text_layouts::LAYOUTS;
 use mmu_core::rpc::serve_stdio;
-use mmu_core::{ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy, SearchCache};
+use mmu_core::{
+    ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy, SearchCache, ServerSettings,
+};
 use serde_json::{json, Value};
 use std::env;
 use std::io;
@@ -39,6 +45,7 @@ pub struct McpHandler {
     last_read: LastReadTracker,
     search: SearchCache,
     next_cleanup_check: Option<Instant>,
+    settings: ServerSettings,
 }
 impl McpHandler {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, mmu_core::StoreError> {
@@ -54,6 +61,7 @@ impl McpHandler {
             last_read: LastReadTracker::default(),
             search: SearchCache::default(),
             next_cleanup_check: None,
+            settings: ServerSettings::default(),
         })
     }
 
@@ -64,7 +72,9 @@ impl McpHandler {
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION}
             })),
-            "tools/list" => Ok(json!({"tools": self.tool_defs()})),
+            "tools/list" => Ok(self
+                .settings
+                .list_tools(self.tool_defs(), tool_defs::MAINTENANCE_TOOLS)),
             "tools/call" => self.handle_tool_call(params),
             _ => Err((-32601, format!("method not found: {method}"))),
         }
@@ -79,12 +89,7 @@ impl McpHandler {
         let raw_args = params.get("arguments").unwrap_or(&empty);
         let canonical_args = match canonicalize_path_args(name, raw_args) {
             Ok(args) => args,
-            Err(message) => {
-                return Ok(json!({
-                    "content": [{"type": "text", "text": message}],
-                    "isError": true
-                }))
-            }
+            Err(message) => return Ok(self.settings.answer_tool(LAYOUTS, name, &Err(message))),
         };
         let args = &canonical_args;
         if name != "memory_task_cleanup" {
@@ -126,22 +131,14 @@ impl McpHandler {
             "memory_changes" => self.tool_memory_changes(args),
             "memory_agenda" => self.tool_memory_agenda(args),
             "memory_duplicates" => self.tool_memory_duplicates(args),
+            "memory_graph" => self.tool_memory_graph(args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
 
-        match result {
-            Ok(payload) => {
-                self.publish_activity(name, args, &payload);
-                Ok(json!({
-                    "content": [{"type": "text", "text": payload.to_string()}],
-                    "isError": false
-                }))
-            }
-            Err(message) => Ok(json!({
-                "content": [{"type": "text", "text": message}],
-                "isError": true
-            })),
+        if let Ok(payload) = &result {
+            self.publish_activity(name, args, payload);
         }
+        Ok(self.settings.answer_tool(LAYOUTS, name, &result))
     }
 }
 
@@ -160,6 +157,7 @@ fn main() -> io::Result<()> {
             std::process::exit(1);
         }
     };
+    handler.settings = ServerSettings::from_env();
     let stdin = io::stdin();
     let stdout = io::stdout();
     serve_stdio(stdin.lock(), stdout.lock(), &mut |method, params| {

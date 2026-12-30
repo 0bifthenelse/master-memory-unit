@@ -291,7 +291,7 @@ pub(crate) fn render_footer(
                 let path_chars = sel_path.len() as u16 + 3;
                 let hints_budget = area.width.saturating_sub(path_chars + 7);
                 // Reference compact ordering
-                let hints = "j/k select · enter expand · / search · d inspect · x delete · q quit";
+                let hints = "j/k select · enter expand · g graph · / search · d inspect · x delete · q quit";
                 let hints_display = if hints.len() as u16 > hints_budget {
                     truncate_cells(hints, hints_budget as usize, Side::Right)
                 } else {

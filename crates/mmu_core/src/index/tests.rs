@@ -26,7 +26,7 @@ fn incremental_update_matches_regeneration() {
             content.to_string(),
         );
         store.write_record_atomic(Path::new(path), &record).unwrap();
-        update_index_for_record(&store, Path::new(path)).unwrap();
+        update_indexes(&store, &[Path::new(path)]).unwrap();
     };
     write("a/b/ONE", "1");
     write("a/b/TWO", "22");
@@ -35,10 +35,9 @@ fn incremental_update_matches_regeneration() {
     store
         .move_record(Path::new("a/b/TWO"), Path::new("a/c/TWO"))
         .unwrap();
-    update_index_for_record(&store, Path::new("a/b/TWO")).unwrap();
-    update_index_for_record(&store, Path::new("a/c/TWO")).unwrap();
+    update_indexes(&store, &[Path::new("a/b/TWO"), Path::new("a/c/TWO")]).unwrap();
     store.trash_record(Path::new("a/c/THREE")).unwrap();
-    update_index_for_record(&store, Path::new("a/c/THREE")).unwrap();
+    update_indexes(&store, &[Path::new("a/c/THREE")]).unwrap();
     for rel in ["a/b", "a/c", "a", ""] {
         let on_disk = std::fs::read_to_string(dir.join(rel).join(INDEX_FILE_NAME)).unwrap();
         let regenerated = regenerate_index(&store, Path::new(rel)).unwrap();
@@ -109,7 +108,7 @@ fn ancestor_aggregates_update_without_full_rescan() {
         .write_record_atomic(Path::new("a/b/c/RECORD"), &record)
         .unwrap();
 
-    update_index_and_ancestors(&store, Path::new("a/b/c")).unwrap();
+    update_indexes(&store, &[Path::new("a/b/c/RECORD")]).unwrap();
 
     let root_index = regenerate_index(&store, Path::new("")).unwrap();
     assert_eq!(root_index.recursive_memory_count, 1);
@@ -132,7 +131,7 @@ fn root_aggregates_exclude_operational_namespaces() {
             "HELLO".to_string(),
         );
         store.write_record_atomic(Path::new(path), &record).unwrap();
-        update_index_and_ancestors(&store, Path::new(path).parent().unwrap()).unwrap();
+        update_indexes(&store, &[Path::new(path)]).unwrap();
     }
 
     let root_index = regenerate_index(&store, Path::new("")).unwrap();

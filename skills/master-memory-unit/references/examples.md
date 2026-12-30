@@ -24,3 +24,6 @@
 | A search shows the same fact | Use it, write nothing |
 | Two agents may edit the same file | `short_lock` first, `short_unlock` after |
 | Work stops in the middle | One checkpoint in `session_steps` |
+| You start two subagents on one project | `imc_dashboard` first, then give each its agent name, the room and `parent` |
+| A note is `NOTE_TAKEN` | Take another note, or write to its agent with `imc_dm` |
+| You need the answer of another agent to go on | `imc_dashboard` with `wait_seconds` 20 |

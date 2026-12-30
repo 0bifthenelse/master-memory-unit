@@ -6,8 +6,6 @@ use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
 
-const ABANDONED_LOCK_MAX_AGE_SECONDS: u64 = 300;
-
 impl crate::McpHandler {
     pub(crate) fn tool_memory_prune_empty(&mut self, args: &Value) -> Result<Value, String> {
         let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
@@ -91,9 +89,13 @@ impl crate::McpHandler {
 
         wait_for_clean_search(&self.store)?;
         let recovered_locks =
-            mmu_core::recover_abandoned_locks(&self.store, ABANDONED_LOCK_MAX_AGE_SECONDS)
+            mmu_core::recover_abandoned_locks(&self.store, mmu_core::LOCK_MAX_AGE_SECONDS)
                 .unwrap_or(0);
 
+        // No process may go on with an index from before.
+        self.store
+            .bump_generation()
+            .map_err(|error| error.to_string())?;
         for _attempt in 0..3 {
             let generation = self
                 .store
@@ -137,37 +139,39 @@ impl crate::McpHandler {
     }
 }
 
+/// Writes the INDEX of each folder after those of its child folders, because it adds up their counts.
 fn rebuild_indexes_recursive(
     store: &MemoryStore,
     dir: &Path,
     relative: &Path,
 ) -> Result<(), String> {
-    regenerate_index(store, relative).map_err(|error| error.to_string())?;
+    let has_reserved_children = relative.as_os_str().is_empty() || is_nested_store(dir);
     let entries =
         fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|error| error.to_string())?;
         let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if !file_type.is_dir() || file_type.is_symlink() {
+        if !file_type.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        // The root and nested stores (a directory owning `internal/`) keep
-        // their operational namespaces out of the INDEX tree.
-        if (relative.as_os_str().is_empty() || dir.join("internal").is_dir())
-            && mmu_core::default_skip_top_level_dirs().contains(&name.as_str())
+        if has_reserved_children && mmu_core::default_skip_top_level_dirs().contains(&name.as_str())
         {
             continue;
         }
-        // Like regenerate_index: directories with non-canonical names (e.g. a
-        // nested store) are not namespaces here.
+        // Directories with non-canonical names are not namespaces here.
         if !mmu_core::is_valid_dir_name(&name) || !mmu_core::is_singular_name(&name) {
             continue;
         }
-        let child = relative.join(&name);
-        rebuild_indexes_recursive(store, &entry.path(), &child)?;
+        rebuild_indexes_recursive(store, &entry.path(), &relative.join(&name))?;
     }
+    regenerate_index(store, relative).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// True for the root folder of a memory store. An ordinary folder may have a child named `internal`.
+pub(crate) fn is_nested_store(dir: &Path) -> bool {
+    dir.join("internal/search/SEARCH_GENERATION").is_file()
 }
 
 fn prune_index_only_namespaces(

@@ -1,6 +1,8 @@
 use crate::paths::{is_valid_dir_name, is_valid_file_name};
-use crate::persistent::{atomic_write_bytes, MemoryStore, StoreError};
+use crate::persistent::{atomic_write_derived, MemoryStore, StoreError};
 use crate::record::{now_rfc3339, MemoryRecord};
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const INDEX_FILE_NAME: &str = "INDEX";
@@ -386,26 +388,9 @@ pub fn regenerate_index(store: &MemoryStore, rel_dir: &Path) -> Result<IndexFile
         .as_ref()
         .is_none_or(|stored| !same_index_content(stored, &index))
     {
-        atomic_write_bytes(&dir_path, INDEX_FILE_NAME, index.serialize().as_bytes())?;
+        atomic_write_derived(&dir_path, INDEX_FILE_NAME, index.serialize().as_bytes())?;
     }
     Ok(index)
-}
-
-/// Regenerates `rel_dir`'s INDEX, then walks upward regenerating each
-/// ancestor's INDEX so aggregates stay consistent without a full tree scan.
-pub fn update_index_and_ancestors(store: &MemoryStore, rel_dir: &Path) -> Result<(), StoreError> {
-    regenerate_index(store, rel_dir)?;
-
-    let mut current: PathBuf = rel_dir.to_path_buf();
-    while let Some(parent) = current.parent() {
-        regenerate_index(store, parent)?;
-        if parent.as_os_str().is_empty() {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-
-    Ok(())
 }
 
 fn record_entry(name: String, record: MemoryRecord) -> IndexEntry {
@@ -440,7 +425,7 @@ fn dir_entry(name: String, child: &IndexFile) -> IndexEntry {
     }
 }
 
-/// Recomputes aggregates from entries exactly like `regenerate_index`.
+/// Recomputes aggregates from entries exactly like `aggregate_index_at`.
 fn recompute_aggregates(index: &mut IndexFile) {
     index
         .entries
@@ -471,69 +456,70 @@ fn recompute_aggregates(index: &mut IndexFile) {
     };
 }
 
-/// Updates the INDEX of one record's directory and every ancestor in place,
-/// touching only the changed entry per level. Falls back to regeneration when
-/// an INDEX is missing, malformed, or would become empty.
-pub fn update_index_for_record(store: &MemoryStore, rel_record: &Path) -> Result<(), StoreError> {
-    let parent = rel_record.parent().unwrap_or(Path::new(""));
-    let Some(name) = rel_record.file_name().and_then(|n| n.to_str()) else {
-        return update_index_and_ancestors(store, parent);
+/// Brings the INDEX files up to date after changes at `paths`, deepest folders first, so each folder is
+/// written once at most. Each record is read again: another process may have written a newer one.
+/// A missing or damaged INDEX, and one without entries, is generated from its folder.
+pub fn update_indexes(store: &MemoryStore, paths: &[&Path]) -> Result<(), StoreError> {
+    // Depth and path of a folder, with its changed entries. `None` removes an entry.
+    let mut folders: BTreeMap<(Reverse<usize>, PathBuf), ChangedEntries> = BTreeMap::new();
+    let queue = |folders: &mut BTreeMap<_, ChangedEntries>, dir: &Path, name, entry| {
+        let depth = Reverse(dir.components().count());
+        folders
+            .entry((depth, dir.to_path_buf()))
+            .or_default()
+            .insert(name, entry);
     };
-    let dir_path = store.resolve_dir(parent)?;
-    let Some(mut index) = read_index_file(&dir_path) else {
-        return update_index_and_ancestors(store, parent);
-    };
-    index.entries.retain(|entry| entry.name != name);
-    if let Some(record) = std::fs::read_to_string(dir_path.join(name))
-        .ok()
-        .and_then(|raw| MemoryRecord::parse(&raw).ok())
-    {
-        index.entries.push(record_entry(name.to_string(), record));
-    }
-    if index.entries.is_empty() {
-        return update_index_and_ancestors(store, parent);
-    }
-    recompute_aggregates(&mut index);
-    atomic_write_bytes(&dir_path, INDEX_FILE_NAME, index.serialize().as_bytes())?;
-
-    let mut child: PathBuf = parent.to_path_buf();
-    let mut child_index = index;
-    while let Some(ancestor) = child.parent() {
-        let ancestor = ancestor.to_path_buf();
-        let ancestor_path = store.resolve_dir(&ancestor)?;
-        let child_name = child
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        child_index = match read_index_file(&ancestor_path) {
-            Some(mut ancestor_index) => {
-                ancestor_index
-                    .entries
-                    .retain(|entry| entry.name != child_name);
-                let skipped = ancestor.as_os_str().is_empty()
-                    && crate::path_policy::default_skip_top_level_dirs()
-                        .contains(&child_name.as_str());
-                if !skipped && is_valid_dir_name(&child_name) {
-                    ancestor_index
-                        .entries
-                        .push(dir_entry(child_name, &child_index));
-                }
-                recompute_aggregates(&mut ancestor_index);
-                atomic_write_bytes(
-                    &ancestor_path,
-                    INDEX_FILE_NAME,
-                    ancestor_index.serialize().as_bytes(),
-                )?;
-                ancestor_index
-            }
-            None => regenerate_index(store, &ancestor)?,
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
         };
-        if ancestor.as_os_str().is_empty() {
-            break;
+        let dir = path.parent().unwrap_or(Path::new(""));
+        let entry = std::fs::read_to_string(store.resolve_dir(dir)?.join(name))
+            .ok()
+            .and_then(|raw| MemoryRecord::parse(&raw).ok())
+            .map(|record| record_entry(name.to_string(), record));
+        queue(&mut folders, dir, name.to_string(), entry);
+    }
+    while let Some(((_, dir), changed)) = folders.pop_first() {
+        let index = apply_entries(store, &dir, changed)?;
+        let (Some(parent), Some(name)) = (dir.parent(), dir.file_name().and_then(|n| n.to_str()))
+        else {
+            continue;
+        };
+        let is_skipped = parent.as_os_str().is_empty()
+            && crate::path_policy::default_skip_top_level_dirs().contains(&name);
+        if !is_skipped && is_valid_dir_name(name) {
+            let entry = dir_entry(name.to_string(), &index);
+            queue(&mut folders, parent, name.to_string(), Some(entry));
         }
-        child = ancestor;
     }
     Ok(())
+}
+
+type ChangedEntries = BTreeMap<String, Option<IndexEntry>>;
+
+fn apply_entries(
+    store: &MemoryStore,
+    rel_dir: &Path,
+    changed: ChangedEntries,
+) -> Result<IndexFile, StoreError> {
+    let dir_path = store.resolve_dir(rel_dir)?;
+    let Some(stored) = read_index_file(&dir_path) else {
+        return regenerate_index(store, rel_dir);
+    };
+    let mut index = stored.clone();
+    index
+        .entries
+        .retain(|entry| !changed.contains_key(&entry.name));
+    index.entries.extend(changed.into_values().flatten());
+    if index.entries.is_empty() {
+        return regenerate_index(store, rel_dir);
+    }
+    recompute_aggregates(&mut index);
+    if !same_index_content(&stored, &index) {
+        atomic_write_derived(&dir_path, INDEX_FILE_NAME, index.serialize().as_bytes())?;
+    }
+    Ok(index)
 }
 
 #[cfg(test)]

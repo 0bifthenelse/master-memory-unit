@@ -16,18 +16,23 @@ pub(super) fn save_snapshot(dir: &Path, generation: u64, index: &SearchIndex) ->
     atomic_write_bytes(dir, SEARCH_INDEX_FILE_NAME, bytes.as_bytes())
 }
 
-/// The saved index, when it belongs to `generation`. An old one is refused after its first two lines.
-pub(super) fn load_snapshot(dir: &Path, generation: u64) -> Option<SearchIndex> {
+/// The saved index and its generation, unless it is newer than `up_to`.
+pub(super) fn load_snapshot(dir: &Path, up_to: u64) -> Option<(u64, SearchIndex)> {
     let mut reader = BufReader::new(File::open(dir.join(SEARCH_INDEX_FILE_NAME)).ok()?);
     let mut raw = String::new();
     reader.read_line(&mut raw).ok()?;
     reader.read_line(&mut raw).ok()?;
-    if raw != header(generation) {
+    let generation = raw
+        .strip_prefix("TYPE=SEARCH_INDEX\nGENERATION=")?
+        .strip_suffix('\n')?
+        .parse()
+        .ok()?;
+    if generation > up_to {
         return None;
     }
     raw.clear();
     reader.read_to_string(&mut raw).ok()?;
-    parse_body(&raw)
+    Some((generation, parse_body(&raw)?))
 }
 
 fn serialize(generation: u64, index: &SearchIndex) -> String {

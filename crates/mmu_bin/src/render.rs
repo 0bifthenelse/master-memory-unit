@@ -5,12 +5,14 @@ use crate::map::{render_core_at, render_map_content};
 use crate::panels::{render_footer, render_panels};
 use crate::terminal::InputMode;
 use crate::text::put_cell;
+use crate::tui::graph::render_graph;
+use crate::tui::inspector::help_text;
 use crate::tui::topology::DisplayTopology;
 use crate::tui::TuiApp;
 use ratatui::layout::Alignment;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use std::time::Instant;
 
 // ── Reference Palette ─────────────────────────────────────────────────────
@@ -77,6 +79,11 @@ pub(crate) fn render_tui(
         }
     }
 
+    if let Some(view) = &app.graph {
+        render_graph(frame.buffer_mut(), area, app, view, tc);
+        return;
+    }
+
     // ── Compute topology + layout ────────────────────────────────
     let now = Instant::now();
     let frames = app.animator.frame_at(now, app.config.animation_enabled);
@@ -104,7 +111,7 @@ pub(crate) fn render_tui(
     frame.render_widget(block, area);
 
     // ── Blink phase ──────────────────────────────────────────────
-    let blink = if app.config.animation_enabled {
+    let blink = if app.config.animation_enabled && app.is_moving() {
         app.current_blink_phase()
     } else {
         BlinkPhase::Visible
@@ -124,6 +131,19 @@ pub(crate) fn render_tui(
 
     // ── Footer on bottom border row ──────────────────────────────
     render_footer(frame, &layout, app, input_mode, tc);
+}
+
+/// The key list over the present screen.
+pub(crate) fn render_help(frame: &mut ratatui::Frame<'_>, supports_truecolor: bool) {
+    let style = |color| Style::default().fg(fg(color, supports_truecolor));
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" help ")
+        .border_style(style(CYAN));
+    let area = frame.area();
+    frame.render_widget(Clear, area);
+    let text = Paragraph::new(help_text()).style(style(TEXT)).block(block);
+    frame.render_widget(text, area);
 }
 
 /// Emergency mode: frame, core, selected path, quit/nav hints.

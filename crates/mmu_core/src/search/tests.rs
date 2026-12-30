@@ -232,19 +232,19 @@ fn a_replaced_record_leaves_no_old_terms_and_reuses_its_slot() {
 }
 
 #[test]
-fn snapshot_loads_only_for_its_generation() {
+fn snapshot_loads_for_its_generation_and_later_ones() {
     let (store, dir) = temp_store();
     seed(&store, "a/RECORD", &["tag"], "SEARCHABLE\nBODY \u{e9}");
     seed(&store, "a/SECOND", &[], "");
     save_snapshot(&dir, 42, &index_of(&store)).unwrap();
-    let loaded = load_snapshot(&dir, 42).unwrap();
+    let (_, loaded) = load_snapshot(&dir, 42).unwrap();
     assert!(loaded.records().eq(index_of(&store).records()));
     assert_eq!(
         loaded.search_ranked("body", None, None, 10, 0).hits.len(),
         1
     );
     assert!(load_snapshot(&dir, 4).is_none());
-    assert!(load_snapshot(&dir, 43).is_none());
+    assert_eq!(load_snapshot(&dir, 43).unwrap().0, 42);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -263,43 +263,34 @@ fn malformed_and_old_snapshots_are_refused() {
 }
 
 #[test]
-fn a_cold_cache_applies_a_change_to_the_saved_snapshot() {
+fn a_foreign_change_is_caught_up_and_a_gap_forces_a_rebuild() {
     let (store, dir) = temp_store();
     let policy = PathPolicy::new(store.root());
+    let mut warm = SearchCache::default();
     seed(&store, "a/ONE", &[], "first");
-    assert_eq!(
-        SearchCache::default().fresh(&store, &policy).unwrap().1,
-        "rebuilt"
-    );
+    assert_eq!(warm.fresh(&store, &policy).unwrap().1, "rebuilt");
+    let base = || std::fs::read(dir.join("internal/search/SEARCH_INDEX")).unwrap();
+    let base_before = base();
 
-    let before = store.search_generation().unwrap();
     seed(&store, "a/TWO", &[], "second");
-    let record = store.read_record(Path::new("a/TWO")).unwrap();
-    let change = vec![("a/TWO".to_string(), Some(record))];
-    let mut writer = SearchCache::default();
-    writer.apply_changes(&store, before, 1, change);
-    assert_eq!(writer.fresh(&store, &policy).unwrap().1, "memory");
+    store
+        .move_record(Path::new("a/ONE"), Path::new("b/ONE"))
+        .unwrap();
+    for (cache, expected) in [
+        (&mut warm, "memory"),
+        (&mut SearchCache::default(), "persisted"),
+    ] {
+        let (index, source, _) = cache.fresh(&store, &policy).unwrap();
+        assert_eq!(source, expected);
+        assert!(index.records().eq(index_of(&store).records()));
+    }
+    assert!(base() == base_before, "the saved index stays as it is");
 
-    let mut reader = SearchCache::default();
-    let (index, source, generation) = reader.fresh(&store, &policy).unwrap();
-    assert_eq!((source, generation), ("persisted", before + 1));
-    assert!(index.records().eq(index_of(&store).records()));
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-#[test]
-fn a_change_after_an_unknown_write_forces_a_rebuild() {
-    let (store, dir) = temp_store();
-    let policy = PathPolicy::new(store.root());
-    let mut cache = SearchCache::default();
-    cache.fresh(&store, &policy).unwrap();
-
-    let before = store.search_generation().unwrap();
-    seed(&store, "a/UNKNOWN", &[], "from a different process");
-    seed(&store, "a/OWN", &[], "own");
-    let record = store.read_record(Path::new("a/OWN")).unwrap();
-    cache.apply_changes(&store, before, 1, vec![("a/OWN".to_string(), Some(record))]);
-    let (index, source, _) = cache.fresh(&store, &policy).unwrap();
-    assert_eq!((source, index.len()), ("rebuilt", 2));
+    // A program before 0.3 moves the generation without a log entry.
+    store.bump_generation().unwrap();
+    seed(&store, "a/THREE", &[], "third");
+    let (index, source, _) = warm.fresh(&store, &policy).unwrap();
+    assert_eq!((source, index.len()), ("rebuilt", 3));
+    assert!(base() != base_before);
     std::fs::remove_dir_all(&dir).ok();
 }

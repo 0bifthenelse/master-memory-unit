@@ -1,6 +1,7 @@
 //! Search index over all records: ranking, word forms, and the lines that match a query.
 pub mod cache;
 mod excerpt;
+pub mod likeness;
 mod snapshot;
 mod terms;
 #[cfg(test)]
@@ -286,8 +287,7 @@ impl SearchIndex {
             if found.is_empty() {
                 continue;
             }
-            let found_count = found.len() as f32;
-            let weight = (1.0 + (record_count - found_count + 0.5) / (found_count + 0.5)).ln();
+            let weight = self.word_weight(found.len());
             for (record, count) in found {
                 let length = self.lengths[record as usize] as f32;
                 let norm = K1 * (1.0 - B + B * length / average_length);

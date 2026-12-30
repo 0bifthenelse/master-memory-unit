@@ -19,7 +19,6 @@ impl crate::McpHandler {
             mmu_core::RecordLock::acquire(&self.store, &from_path).map_err(|e| e.to_string())?;
 
         let record_before = self.store.read_record(Path::new(&from_path)).ok();
-        let g_before = self.search_generation_now();
         let result = self
             .store
             .move_record(Path::new(&from_path), Path::new(&to_path));
@@ -42,13 +41,7 @@ impl crate::McpHandler {
         );
 
         result.map_err(|e| e.to_string())?;
-        let moved = self.store.read_record(Path::new(&to_path)).ok();
-        self.after_mutation(
-            g_before,
-            &[&from_path, &to_path],
-            vec![(from_path.clone(), None), (to_path.clone(), moved)],
-            None,
-        )?;
+        self.after_mutation(&[Path::new(&from_path), Path::new(&to_path)])?;
 
         Ok(json!({
             "from_path": from_path,
@@ -61,22 +54,15 @@ impl crate::McpHandler {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
 
-        let g_before = self.search_generation_now();
         let trashed = self
             .store
             .trash_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
-        let trashed_str = trashed.to_string_lossy().to_string();
-        self.after_mutation(
-            g_before,
-            &[&path, &trashed_str],
-            vec![(path.clone(), None)],
-            None,
-        )?;
+        self.after_mutation(&[Path::new(&path), &trashed])?;
 
         Ok(json!({
             "path": path,
-            "trashed_path": trashed_str,
+            "trashed_path": trashed.to_string_lossy(),
             "action": "trashed",
         }))
     }
@@ -86,17 +72,10 @@ impl crate::McpHandler {
         self.check_not_reserved(&path)?;
         let trashed_str = format!("trash/{path}");
 
-        let g_before = self.search_generation_now();
         self.store
             .restore_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
-        let restored = self.store.read_record(Path::new(&path)).ok();
-        self.after_mutation(
-            g_before,
-            &[&path, &trashed_str],
-            vec![(path.clone(), restored)],
-            None,
-        )?;
+        self.after_mutation(&[Path::new(&path), Path::new(&trashed_str)])?;
 
         Ok(json!({
             "path": path,
@@ -117,11 +96,10 @@ impl crate::McpHandler {
             );
         }
 
-        let g_before = self.search_generation_now();
         self.store
             .purge_record(Path::new(&trashed_path))
             .map_err(|e| e.to_string())?;
-        self.after_mutation(g_before, &[&trashed_path], Vec::new(), Some(1))?;
+        self.after_mutation(&[Path::new(&trashed_path)])?;
 
         Ok(json!({
             "trashed_path": trashed_path,

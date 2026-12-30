@@ -1,9 +1,11 @@
+//! Board messages and private messages: post and read.
 use mmu_core::{short_key, ShortEntry, ShortEntryType};
 use serde_json::{json, Value};
 
+use crate::rooms::{board_entry_prefix, message_id, normalize_room, room_of_key, GENERAL_ROOM};
 use crate::{
-    arg_str, dm_view, make_message_id, now_rfc3339, sanitize_agent, validate_agent, validate_text,
-    validate_topic, ImcMcpHandler, BOARD_CAP, BOARD_NAMESPACE, DM_CAP, DM_NAMESPACE,
+    arg_str, dm_view, id_suffix, now_rfc3339, sanitize_agent, validate_agent, validate_text,
+    validate_topic, ImcMcpHandler, BOARD_NAMESPACE, DM_NAMESPACE, MESSAGE_TTL_SECONDS,
 };
 
 fn escape_glob(raw: &str) -> String {
@@ -17,75 +19,125 @@ fn escape_glob(raw: &str) -> String {
     escaped
 }
 
-fn parse_entries(pairs: Vec<(String, String)>) -> Vec<(String, ShortEntry, Value)> {
-    let mut out = Vec::with_capacity(pairs.len());
-    for (key, raw) in pairs {
-        let Some(entry) = ShortEntry::parse(&raw) else {
-            continue;
-        };
-        if let Ok(parsed) = serde_json::from_str::<Value>(&entry.content) {
-            out.push((key, entry, parsed));
-        }
+/// Pattern for the private messages of `agent`. Other names can give the same pattern, so check `to`.
+pub(crate) fn dm_pattern(agent: &str) -> String {
+    let name = format!("{}:*", escape_glob(&sanitize_agent(agent)));
+    short_key(DM_NAMESPACE, &name)
+}
+
+pub(crate) struct StoredMessage {
+    pub(crate) key: String,
+    pub(crate) entry: ShortEntry,
+    pub(crate) content: Value,
+}
+
+impl StoredMessage {
+    pub(crate) fn field(&self, name: &str) -> Option<&str> {
+        self.content.get(name).and_then(Value::as_str)
     }
-    out
+
+    pub(crate) fn sender(&self) -> &str {
+        self.field("from").unwrap_or(&self.entry.agent)
+    }
+
+    pub(crate) fn board_view(&self) -> Value {
+        json!({
+            "id": message_id(&self.key),
+            "agent": self.sender(),
+            "topic": self.field("topic").unwrap_or("GENERAL"),
+            "text": self.field("text").unwrap_or(""),
+            "created_at": self.entry.created_at,
+            "room": room_of_key(&self.key),
+        })
+    }
+}
+
+pub(crate) struct PostedMessage {
+    pub(crate) id: String,
+    pub(crate) entry_key: String,
+    pub(crate) created_at: String,
 }
 
 impl ImcMcpHandler {
-    pub(super) fn scan_pattern_entries(
-        &mut self,
-        pattern: &str,
-    ) -> Result<Vec<(String, ShortEntry, Value)>, String> {
-        let keys = self.redis.scan_keys(pattern)?;
-        let pairs = self.redis.get_many(&keys)?;
-        Ok(parse_entries(pairs))
+    /// The messages at `keys`, in the same order. Expired and damaged ones are left out.
+    pub(crate) fn load_messages(&mut self, keys: &[String]) -> Result<Vec<StoredMessage>, String> {
+        let pairs = self.redis.get_many(keys)?;
+        Ok(pairs
+            .into_iter()
+            .filter_map(|(key, raw)| {
+                let entry = ShortEntry::parse(&raw)?;
+                let content = serde_json::from_str(&entry.content).ok()?;
+                Some(StoredMessage {
+                    key,
+                    entry,
+                    content,
+                })
+            })
+            .collect())
     }
 
-    pub(super) fn scan_board_entries(
+    /// Posts in `room`. `note` is the id of the note that the message is about.
+    pub(crate) fn post_message(
         &mut self,
-    ) -> Result<Vec<(String, ShortEntry, Value)>, String> {
-        let pattern = short_key(BOARD_NAMESPACE, "*");
-        self.scan_pattern_entries(&pattern)
-    }
-
-    pub(super) fn scan_dm_entries(&mut self) -> Result<Vec<(String, ShortEntry, Value)>, String> {
-        let pattern = short_key(DM_NAMESPACE, "*");
-        self.scan_pattern_entries(&pattern)
+        room: &str,
+        agent: &str,
+        topic: &str,
+        text: &str,
+        note: Option<&str>,
+    ) -> Result<PostedMessage, String> {
+        let mut content = json!({
+            "v": 1,
+            "chan": "board",
+            "from": agent,
+            "topic": topic,
+            "room": room,
+            "ts": now_rfc3339(),
+            "text": text,
+        });
+        if let Some(note) = note {
+            content["note"] = json!(note);
+        }
+        let entry = ShortEntry::new(
+            ShortEntryType::Short,
+            String::new(),
+            agent.to_string(),
+            content.to_string(),
+        );
+        let created_at = entry.created_at.clone();
+        let prefix = board_entry_prefix(room);
+        let id = self.redis.add_stamped(
+            &short_key(BOARD_NAMESPACE, &prefix),
+            &prefix,
+            &id_suffix(agent),
+            entry,
+            MESSAGE_TTL_SECONDS,
+        )?;
+        self.trim_room(room)?;
+        Ok(PostedMessage {
+            entry_key: format!("{prefix}{id}"),
+            id,
+            created_at,
+        })
     }
 
     pub(super) fn tool_imc_post(&mut self, args: &Value) -> Result<Value, String> {
         let agent = validate_agent(&arg_str(args, "agent")?)?;
         let text = validate_text(&arg_str(args, "text")?)?;
         let topic = validate_topic(args.get("topic").and_then(Value::as_str));
+        let room = match args.get("room").and_then(Value::as_str) {
+            Some(raw) => normalize_room(raw)?,
+            None => GENERAL_ROOM.to_string(),
+        };
 
-        let message_id = make_message_id(&agent);
-        let content = json!({
-            "v": 1,
-            "chan": "board",
-            "from": agent,
-            "topic": topic,
-            "ts": now_rfc3339(),
-            "text": text,
-        })
-        .to_string();
-
-        let redis_key = short_key(BOARD_NAMESPACE, &message_id);
-        let entry = ShortEntry::new(
-            ShortEntryType::Short,
-            message_id.clone(),
-            agent.clone(),
-            content,
-        );
-        self.redis.put(&redis_key, &entry)?;
-        self.touch_presence(&agent, "ONLINE")?;
-        self.redis
-            .cleanup_oldest_first(&short_key(BOARD_NAMESPACE, "*"), BOARD_CAP)?;
-
+        let posted = self.post_message(&room, &agent, &topic, &text, None)?;
+        self.touch_presence(&agent)?;
         Ok(json!({
-            "message_id": message_id,
-            "redis_key": redis_key,
+            "message_id": posted.id,
+            "redis_key": short_key(BOARD_NAMESPACE, &posted.entry_key),
             "stm_namespace": BOARD_NAMESPACE,
-            "stm_key": message_id,
-            "created_at": entry.created_at,
+            "stm_key": posted.entry_key,
+            "created_at": posted.created_at,
+            "room": room,
         }))
     }
 
@@ -93,35 +145,24 @@ impl ImcMcpHandler {
         if let Some(agent) = args.get("agent").and_then(Value::as_str) {
             let trimmed = agent.trim();
             if !trimmed.is_empty() {
-                self.touch_presence(trimmed, "ONLINE")?;
+                self.touch_presence(trimmed)?;
             }
         }
         let limit = (args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize).min(50);
         let cursor = args.get("cursor").and_then(Value::as_u64).unwrap_or(0) as usize;
+        let room = args
+            .get("room")
+            .and_then(Value::as_str)
+            .map(normalize_room)
+            .transpose()?;
 
-        let mut rows = self.scan_board_entries()?;
-        rows.sort_by(|a, b| {
-            b.1.created_at
-                .cmp(&a.1.created_at)
-                .then_with(|| b.0.cmp(&a.0))
-        });
-
-        let messages: Vec<Value> = rows
-            .into_iter()
-            .skip(cursor)
-            .take(limit)
-            .map(|(key, entry, parsed)| {
-                let id = key.rsplit(':').next().unwrap_or("").to_string();
-                json!({
-                    "id": id,
-                    "agent": parsed.get("from").and_then(Value::as_str).unwrap_or(entry.agent.as_str()),
-                    "topic": parsed.get("topic").and_then(Value::as_str).unwrap_or("GENERAL"),
-                    "text": parsed.get("text").and_then(Value::as_str).unwrap_or(""),
-                    "created_at": entry.created_at,
-                })
-            })
+        let keys = self.board_keys(room.as_deref())?;
+        let page: Vec<String> = keys.into_iter().rev().skip(cursor).take(limit).collect();
+        let messages: Vec<Value> = self
+            .load_messages(&page)?
+            .iter()
+            .map(StoredMessage::board_view)
             .collect();
-
         Ok(json!({"messages": messages, "count": messages.len()}))
     }
 
@@ -130,7 +171,6 @@ impl ImcMcpHandler {
         let to = validate_agent(&arg_str(args, "to")?)?;
         let text = validate_text(&arg_str(args, "text")?)?;
 
-        let message_id = make_message_id(&from);
         let content = json!({
             "v": 1,
             "chan": "dm",
@@ -140,41 +180,41 @@ impl ImcMcpHandler {
             "text": text,
         })
         .to_string();
-
-        let dm_key = format!("{}:{}", sanitize_agent(&to), message_id);
-        let redis_key = short_key(DM_NAMESPACE, &dm_key);
-        let entry = ShortEntry::new(ShortEntryType::Short, dm_key, from.clone(), content);
-        self.redis.put(&redis_key, &entry)?;
-        self.touch_presence(&from, "ONLINE")?;
-        self.redis
-            .cleanup_oldest_first(&short_key(DM_NAMESPACE, "*"), DM_CAP)?;
-
-        Ok(json!({"message_id": message_id, "redis_key": redis_key}))
+        let entry = ShortEntry::new(ShortEntryType::Short, String::new(), from.clone(), content);
+        let prefix = format!("{}:", sanitize_agent(&to));
+        let key_prefix = short_key(DM_NAMESPACE, &prefix);
+        let id = self.redis.add_stamped(
+            &key_prefix,
+            &prefix,
+            &id_suffix(&from),
+            entry,
+            MESSAGE_TTL_SECONDS,
+        )?;
+        self.trim_dms()?;
+        self.touch_presence(&from)?;
+        Ok(json!({"redis_key": format!("{key_prefix}{id}"), "message_id": id}))
     }
 
     pub(super) fn tool_imc_inbox(&mut self, args: &Value) -> Result<Value, String> {
         let agent = validate_agent(&arg_str(args, "agent")?)?;
         let limit = (args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize).min(50);
-        self.touch_presence(&agent, "ONLINE")?;
+        self.touch_presence(&agent)?;
 
-        let pattern = short_key(
-            DM_NAMESPACE,
-            &format!("{}:*", escape_glob(&sanitize_agent(&agent))),
-        );
-        let mut mine: Vec<(String, ShortEntry, Value)> = self
-            .scan_pattern_entries(&pattern)?
-            .into_iter()
-            .filter(|(_, _, parsed)| {
-                parsed.get("to").and_then(Value::as_str) == Some(agent.as_str())
-            })
-            .collect();
-        mine.sort_by(|a, b| b.1.created_at.cmp(&a.1.created_at));
-        mine.truncate(limit);
-
-        let messages: Vec<Value> = mine
-            .iter()
-            .map(|(_, entry, parsed)| dm_view(entry, parsed))
-            .collect();
+        let mut keys = self.message_keys(&dm_pattern(&agent))?;
+        keys.reverse();
+        let mut messages: Vec<Value> = Vec::new();
+        for page in keys.chunks(limit.max(1)) {
+            let stored = self.load_messages(page)?;
+            let mine = stored
+                .iter()
+                .filter(|message| message.field("to") == Some(agent.as_str()))
+                .map(|message| dm_view(&message.entry, &message.content));
+            messages.extend(mine);
+            if messages.len() >= limit {
+                break;
+            }
+        }
+        messages.truncate(limit);
         Ok(json!({"agent": agent, "messages": messages, "count": messages.len()}))
     }
 }

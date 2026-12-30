@@ -229,12 +229,6 @@ impl PathPolicy {
     pub fn relative_to_root<'a>(&self, path: &'a Path) -> Option<&'a Path> {
         path.strip_prefix(&self.memory_root).ok()
     }
-
-    /// Convenience: returns a reference to the reserved directory name for
-    /// use in top-level traversal skip checks (e.g., "unit").
-    pub const fn reserved_dir_name() -> &'static str {
-        "unit"
-    }
 }
 
 /// Fast check that does not canonicalize. Use only for pre-filtering at the
@@ -447,19 +441,6 @@ mod tests {
         // After canonicalization, dot segments are resolved
         assert_eq!(policy.classify(&canonical), PathClassification::MemoryData);
         fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn reserved_dir_name_is_unit() {
-        assert_eq!(PathPolicy::reserved_dir_name(), "unit");
-    }
-
-    #[test]
-    fn default_skip_dirs_includes_unit() {
-        let skip = default_skip_top_level_dirs();
-        assert!(skip.contains(&"unit"));
-        assert!(skip.contains(&"internal"));
-        assert!(skip.contains(&"trash"));
     }
 
     #[test]

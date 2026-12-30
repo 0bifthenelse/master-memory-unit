@@ -1,5 +1,8 @@
 use serde_json::{json, Value};
 
+/// Left out of `tools/list` with `MMU_TOOLS=daily`.
+pub(super) const MAINTENANCE_TOOLS: &[&str] = &["short_touch", "short_stats"];
+
 pub(super) fn tool_defs() -> Vec<Value> {
     vec![
         json!({
@@ -19,7 +22,7 @@ pub(super) fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "short_get",
-            "description": "Reads an entry and updates its access time.",
+            "description": "Reads an entry and renews its lifetime.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

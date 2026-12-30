@@ -1,6 +1,7 @@
 use crate::activity::{
     ActivityConfig, ActivitySource, BlinkPhase, DeploymentAnimator, RecentActivityTracker,
 };
+use crate::tui::graph::GraphView;
 use crate::tui::topology::Side;
 use crate::tui_state::TuiState;
 use crate::watcher::{MemoryWatcher, WatcherReducer};
@@ -81,14 +82,15 @@ pub struct TuiApp {
     pub visible_count: usize,
     /// Whether the live filesystem watcher is operational
     pub live_available: bool,
+    /// The graph, while it is open in place of the map
+    pub graph: Option<GraphView>,
 }
 
 impl TuiApp {
     /// Create a new TUI application state.
     pub fn new(store: MemoryStore, policy: PathPolicy, config: TuiConfig) -> Self {
         let tree = TuiState::open(&store);
-        let total_memories = Self::compute_total_memories(&store, &policy);
-        let total_bytes = Self::compute_total_bytes(&store, &policy);
+        let (total_memories, total_bytes) = read_totals(&store);
         let visible_count = tree.entries.len();
 
         TuiApp {
@@ -117,27 +119,21 @@ impl TuiApp {
             visible_count,
             live_available: false,
             trace_available: false,
+            graph: None,
         }
     }
 
-    /// Compute total indexed memories excluding the reserved unit directory.
-    fn compute_total_memories(store: &MemoryStore, _policy: &PathPolicy) -> u64 {
-        aggregate_index(store, Path::new(""))
-            .map(|index| index.recursive_memory_count)
-            .unwrap_or(0)
-    }
-
-    /// Compute total content bytes excluding the reserved unit directory.
-    fn compute_total_bytes(store: &MemoryStore, _policy: &PathPolicy) -> u64 {
-        aggregate_index(store, Path::new(""))
-            .map(|index| index.recursive_bytes)
-            .unwrap_or(0)
+    /// Returns true while the animator or activity tracker has work.
+    pub fn is_moving(&self) -> bool {
+        self.animator.is_moving() || !self.activity.is_empty()
     }
 
     /// Process pending activity events from the subscriber bus as a batch.
     /// Polls at most 64 events per tick to keep the render loop responsive.
-    pub fn drain_activity_events(&mut self) {
-        if let Some(ref mut sub) = self.activity_subscriber {
+    /// Returns true when something changed.
+    pub fn drain_activity_events(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(sub) = &mut self.activity_subscriber {
             // The TUI only tracks single-shot "recently accessed" activity;
             // operation-lifecycle Start/Complete events (consumed by the Qt
             // frontend's `RootActivityTracker`) are not yet wired here.
@@ -157,10 +153,12 @@ impl TuiApp {
                     )
                 });
                 self.ingest_activity_batch(events, ActivitySource::Mcp, topology_dirty);
+                changed = true;
             }
         }
         // Also drain watcher events (filesystem mutations outside MCP)
-        self.drain_watcher_events();
+        changed |= self.drain_watcher_events();
+        changed
     }
 
     /// Sole ingress for any activity event. Validates, records in the
@@ -224,9 +222,6 @@ impl TuiApp {
     /// Attempt to start the live filesystem watcher. Stores the watcher and
     /// sets `live_available = true` on success; leaves `live_available = false`
     /// on failure so manual `r` refresh remains operational.
-    /// Attempt to start the live filesystem watcher. Stores the watcher and
-    /// sets `live_available = true` on success; leaves `live_available = false`
-    /// on failure so manual `r` refresh remains operational.
     pub fn enable_watcher(&mut self) {
         match MemoryWatcher::start(&self.store, self.policy.clone()) {
             Ok(watcher) => {
@@ -247,8 +242,9 @@ impl TuiApp {
     /// nodes all expect relative paths (`samples/tui/REC`).  We strip the
     /// memory-root prefix here so that activity indicators match tree entries
     /// and `ActivityPath::parse` does not reject absolute paths.
-    pub fn drain_watcher_events(&mut self) {
-        if let Some(ref mut watcher) = self.watcher {
+    /// Returns true when something changed.
+    pub fn drain_watcher_events(&mut self) -> bool {
+        if let Some(watcher) = &mut self.watcher {
             let raw = watcher.poll_events();
             for event in raw {
                 self.watcher_reducer.push(event);
@@ -268,6 +264,9 @@ impl TuiApp {
         }
         if !reduced.is_empty() || topology_dirty {
             self.ingest_activity_batch(reduced, ActivitySource::Filesystem, topology_dirty);
+            true
+        } else {
+            false
         }
     }
 
@@ -278,10 +277,13 @@ impl TuiApp {
     }
 
     /// Check if the current notification has expired.
-    pub fn check_notification_expiry(&mut self) {
+    /// Returns true when a notification was cleared.
+    pub fn check_notification_expiry(&mut self) -> bool {
         if self.notification.is_some() && self.notification_time.elapsed().as_secs() > 5 {
             self.notification = None;
+            return true;
         }
+        false
     }
 
     /// Returns the current blink phase based on global monotonic time.
@@ -303,8 +305,9 @@ impl TuiApp {
             }
         }
         self.visible_count = self.tree.visible.len();
-        self.total_memories = Self::compute_total_memories(&self.store, &self.policy);
-        self.total_bytes = Self::compute_total_bytes(&self.store, &self.policy);
+        let (total_memories, total_bytes) = read_totals(&self.store);
+        self.total_memories = total_memories;
+        self.total_bytes = total_bytes;
     }
 
     /// Apply a filter to the tree entries.
@@ -323,6 +326,15 @@ impl TuiApp {
     }
 }
 
+/// Read total indexed records and content bytes from the root index.
+pub(crate) fn read_totals(store: &MemoryStore) -> (u64, u64) {
+    match aggregate_index(store, Path::new("")) {
+        Ok(index) => (index.recursive_memory_count, index.recursive_bytes),
+        Err(_) => (0, 0),
+    }
+}
+
+pub(crate) mod graph;
 pub(crate) mod inspector;
 #[cfg(test)]
 mod tests;

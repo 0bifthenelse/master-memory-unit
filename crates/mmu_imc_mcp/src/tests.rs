@@ -113,7 +113,7 @@ fn call_err(handler: &mut ImcMcpHandler, name: &str, args: Value) -> String {
 }
 
 #[test]
-fn tools_list_includes_exactly_the_eight_imc_names() {
+fn tools_list_includes_exactly_the_ten_imc_names() {
     let (mut handler, _server) = temp_handler();
     let result = handler.handle_request("tools/list", &json!({})).unwrap();
     let names: Vec<String> = result["tools"]
@@ -131,13 +131,15 @@ fn tools_list_includes_exactly_the_eight_imc_names() {
         "imc_online",
         "imc_admin_feed",
         "imc_stats",
+        "imc_dashboard",
+        "imc_note",
     ] {
         assert!(
             names.contains(&expected.to_string()),
             "missing tool {expected}"
         );
     }
-    assert_eq!(names.len(), 8);
+    assert_eq!(names.len(), 10);
 }
 
 #[test]
@@ -213,7 +215,7 @@ fn handler_answers_list_and_recovers_across_redis_restart() {
     let init = handler.handle_request("initialize", &json!({})).unwrap();
     assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
     let listed = handler.handle_request("tools/list", &json!({})).unwrap();
-    assert_eq!(listed["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 10);
 
     let error = call_err(
         &mut handler,
@@ -355,4 +357,72 @@ fn board_read_with_agent_touches_presence_so_online_sees_reader() {
         .map(|e| e["agent"].as_str().unwrap())
         .collect();
     assert!(agents.contains(&"agent:reader"));
+}
+
+fn dashboard(handler: &mut ImcMcpHandler, agent: &str, limit: usize) -> Value {
+    call(
+        handler,
+        "imc_dashboard",
+        json!({"agent": agent, "room": "shop", "limit": limit}),
+    )
+}
+
+fn texts(view: &Value) -> Vec<String> {
+    let messages = view["messages"].as_array().unwrap();
+    let text = |message: &Value| message["text"].as_str().unwrap().to_string();
+    messages.iter().map(text).collect()
+}
+
+#[test]
+fn a_dashboard_shows_each_message_of_others_once_and_in_order() {
+    let (mut handler, _server) = temp_handler();
+    assert_eq!(dashboard(&mut handler, "reader", 2)["unread"], 0);
+    for number in 1..=3 {
+        let text = format!("m{number}");
+        let post = json!({"agent": "writer", "room": "project/Shop", "text": text});
+        call(&mut handler, "imc_post", post);
+    }
+    let own = json!({"agent": "reader", "room": "shop", "text": "own"});
+    call(&mut handler, "imc_post", own);
+    let private = json!({"from": "writer", "to": "reader", "text": "private"});
+    call(&mut handler, "imc_dm", private);
+
+    let first = dashboard(&mut handler, "reader", 3);
+    assert_eq!((&first["unread"], &first["more"]), (&json!(4), &json!(1)));
+    assert_eq!(texts(&first), ["m1", "m2", "m3"]);
+    assert_eq!(texts(&dashboard(&mut handler, "reader", 3)), ["private"]);
+    let last = dashboard(&mut handler, "reader", 3);
+    assert_eq!((&last["unread"], last.get("more")), (&json!(0), None));
+    assert_eq!(last["agents"][0]["agent"], "reader");
+}
+
+#[test]
+fn a_taken_note_is_free_again_when_its_agent_leaves() {
+    let (mut handler, _server) = temp_handler();
+    dashboard(&mut handler, "ann", 5);
+    dashboard(&mut handler, "ben", 5);
+    let opened = call(
+        &mut handler,
+        "imc_note",
+        json!({"agent": "ann", "text": "check the totals"}),
+    );
+    assert_eq!(
+        (&opened["id"], &opened["room"]),
+        (&json!("n1"), &json!("shop"))
+    );
+    let take = |agent: &str| json!({"agent": agent, "id": "n1", "state": "doing"});
+    assert_eq!(call(&mut handler, "imc_note", take("ann"))["by"], "ann");
+    let refusal = call_err(&mut handler, "imc_note", take("ben"));
+    assert_eq!(refusal, "NOTE_TAKEN: ann works on n1");
+
+    let left = json!({"agent": "ann", "status": "LEFT"});
+    assert_eq!(call(&mut handler, "imc_dashboard", left)["status"], "LEFT");
+    assert_eq!(call(&mut handler, "imc_note", take("ben"))["by"], "ben");
+    let done = json!({"agent": "ben", "id": "n1", "state": "done"});
+    call(&mut handler, "imc_note", done);
+    let view = dashboard(&mut handler, "ben", 5);
+    assert_eq!(
+        (&view["done_notes"], &view["notes"]),
+        (&json!(1), &json!([]))
+    );
 }

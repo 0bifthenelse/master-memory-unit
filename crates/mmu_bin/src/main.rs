@@ -13,7 +13,7 @@ mod tui_state;
 mod watcher;
 
 use commands::{
-    open_store_or_exit, run_ask, run_harden_permissions, run_leak_audit, run_prompt_loop,
+    open_store_or_exit, run_ask, run_graph, run_harden_permissions, run_leak_audit, run_prompt_loop,
 };
 use std::io;
 use terminal::run_tui;
@@ -42,6 +42,14 @@ fn main() {
         let stdin = io::stdin();
         let stdout = io::stdout();
         run_prompt_loop(&store, stdin.lock(), stdout.lock());
+        return;
+    }
+
+    if args.first().map(String::as_str) == Some("graph") {
+        if let Err(message) = run_graph(&args[1..]) {
+            eprintln!("error: {message}");
+            std::process::exit(1);
+        }
         return;
     }
 

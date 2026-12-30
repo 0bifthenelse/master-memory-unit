@@ -1,3 +1,4 @@
+use super::editing::{ContentEdit, RecordEdit};
 use super::*;
 
 pub(super) fn temp_store() -> (MemoryStore, PathBuf) {
@@ -11,6 +12,13 @@ pub(super) fn temp_store() -> (MemoryStore, PathBuf) {
     ));
     let store = MemoryStore::open(&dir).unwrap();
     (store, dir)
+}
+
+pub(super) fn replace_with(text: &str) -> RecordEdit<'_> {
+    RecordEdit {
+        content: ContentEdit::Replace(text),
+        ..RecordEdit::default()
+    }
 }
 
 #[test]
@@ -59,7 +67,7 @@ fn detects_revision_conflict() {
     let rel = Path::new("a/RECORD");
     store.write_record_atomic(rel, &record).unwrap();
 
-    let result = store.write_with_expected_revision(rel, 99, "V2".to_string(), "agent:pi");
+    let result = store.edit_record(rel, 99, replace_with("V2"), "agent:pi");
     assert!(matches!(
         result,
         Err(StoreError::RevisionConflict {
@@ -84,8 +92,9 @@ fn expected_revision_write_bumps_revision() {
     store.write_record_atomic(rel, &record).unwrap();
 
     let updated = store
-        .write_with_expected_revision(rel, 1, "V2".to_string(), "agent:pi")
-        .unwrap();
+        .edit_record(rel, 1, replace_with("V2"), "agent:pi")
+        .unwrap()
+        .record;
     assert_eq!(updated.revision, 2);
     assert_eq!(updated.content, "V2");
     fs::remove_dir_all(&dir).ok();
@@ -105,15 +114,17 @@ fn expected_revision_write_replaces_tags_when_supplied() {
     store.write_record_atomic(rel, &record).unwrap();
 
     let updated = store
-        .write_with_expected_revision_and_tags(
+        .edit_record(
             rel,
             1,
-            "V2".to_string(),
+            RecordEdit {
+                tags: Some("TODO_ITEM".to_string()),
+                ..replace_with("V2")
+            },
             "agent:pi",
-            Some("TODO_ITEM".to_string()),
-            None,
         )
-        .unwrap();
+        .unwrap()
+        .record;
     assert_eq!(updated.tags, vec!["todo_item".to_string()]);
     assert_eq!(store.read_record(rel).unwrap().tags, updated.tags);
     fs::remove_dir_all(&dir).ok();
@@ -133,8 +144,9 @@ fn expected_revision_write_without_tags_preserves_existing_tags() {
     store.write_record_atomic(rel, &record).unwrap();
 
     let updated = store
-        .write_with_expected_revision_and_tags(rel, 1, "V2".to_string(), "agent:pi", None, None)
-        .unwrap();
+        .edit_record(rel, 1, replace_with("V2"), "agent:pi")
+        .unwrap()
+        .record;
     assert_eq!(updated.tags, vec!["existing_tag".to_string()]);
     fs::remove_dir_all(&dir).ok();
 }
@@ -362,52 +374,58 @@ fn task_update_requires_fields_and_rejects_memory_status() {
         "V1".to_string(),
     );
     store.write_record_atomic(rel, &record).unwrap();
-    let missing = store.write_with_expected_revision_and_tags(
+    let missing = store.edit_record(
         rel,
         1,
-        "V2".to_string(),
+        RecordEdit {
+            task: Some(("task".to_string(), Some("open".to_string()), None)),
+            ..replace_with("V2")
+        },
         "agent:pi",
-        None,
-        Some(("task".to_string(), Some("open".to_string()), None)),
     );
     assert!(matches!(missing, Err(StoreError::InvalidTask(_))));
-    let not_task = store.write_with_expected_revision_and_tags(
+    let not_task = store.edit_record(
         rel,
         1,
-        "V2".to_string(),
+        RecordEdit {
+            task: Some((String::new(), Some("done".to_string()), None)),
+            ..replace_with("V2")
+        },
         "agent:pi",
-        None,
-        Some((String::new(), Some("done".to_string()), None)),
     );
     assert!(not_task.unwrap_err().to_string().starts_with("NOT_A_TASK"));
     let task = store
-        .write_with_expected_revision_and_tags(
+        .edit_record(
             rel,
             1,
-            "V2".to_string(),
+            RecordEdit {
+                task: Some((
+                    "task".to_string(),
+                    Some("Open".to_string()),
+                    Some("2026-11-01".to_string()),
+                )),
+                ..replace_with("V2")
+            },
             "agent:pi",
-            None,
-            Some((
-                "task".to_string(),
-                Some("Open".to_string()),
-                Some("2026-11-01".to_string()),
-            )),
         )
-        .unwrap();
+        .unwrap()
+        .record;
     assert_eq!(task.status.as_deref(), Some("open"));
     let reread = store.read_record(rel).unwrap();
     assert_eq!(reread.record_type, "TASK");
     assert_eq!(reread.date.as_deref(), Some("2026-11-01"));
     let done = store
-        .write_with_expected_revision_and_tags(
+        .edit_record(
             rel,
             2,
-            "V3".to_string(),
+            RecordEdit {
+                task: Some((String::new(), Some("done".to_string()), None)),
+                ..replace_with("V3")
+            },
             "agent:pi",
-            None,
-            Some((String::new(), Some("done".to_string()), None)),
         )
-        .unwrap();
+        .unwrap()
+        .record;
     assert_eq!(done.status.as_deref(), Some("done"));
     assert_eq!(done.date.as_deref(), Some("2026-11-01"));
     fs::remove_dir_all(&dir).ok();
@@ -539,7 +557,7 @@ fn failed_revisioned_write_does_not_change_last_write_or_revision() {
     store.write_record_atomic(rel, &record).unwrap();
     let before = store.read_record(rel).unwrap();
 
-    let result = store.write_with_expected_revision(rel, 1, "x".repeat(2004), "agent:pi");
+    let result = store.edit_record(rel, 1, replace_with(&"x".repeat(2004)), "agent:pi");
     assert!(matches!(result, Err(StoreError::RecordTooLarge { .. })));
 
     let after = store.read_record(rel).unwrap();
