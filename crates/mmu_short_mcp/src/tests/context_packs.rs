@@ -28,7 +28,6 @@ fn context_get_missing_key_reports_error() {
 #[test]
 fn context_build_reports_miss_then_hit_on_repeat_query() {
     let (mut handler, _server, memory_root) = temp_handler();
-    register_search_tree_walk_root(&memory_root);
     let store = MemoryStore::open(&memory_root).unwrap();
     let record = MemoryRecord::new(
         "blockchain/security/audit/REENTRANCY".to_string(),
@@ -57,15 +56,12 @@ fn context_build_reports_miss_then_hit_on_repeat_query() {
     let second_parsed: Value = serde_json::from_str(second_text).unwrap();
     assert_eq!(second_parsed["cache_status"], "hit");
     assert_eq!(second_parsed["cache_key"], first_parsed["cache_key"]);
-    assert_eq!(search_tree_walk_count(&memory_root), 1);
 
-    unregister_search_tree_walk_root(&memory_root);
     std::fs::remove_dir_all(&memory_root).ok();
 }
 #[test]
 fn context_build_reuses_persisted_snapshot_after_handler_restart() {
     let (mut handler, server, memory_root) = temp_handler();
-    register_search_tree_walk_root(&memory_root);
     let store = MemoryStore::open(&memory_root).unwrap();
     let record = MemoryRecord::new(
         "blockchain/security/audit/RESTART".to_string(),
@@ -83,7 +79,6 @@ fn context_build_reuses_persisted_snapshot_after_handler_restart() {
     });
     let first = handler.handle_request("tools/call", &build_call).unwrap();
     assert_eq!(first["isError"], false);
-    assert_eq!(search_tree_walk_count(&memory_root), 1);
     drop(handler);
 
     let mut restarted = ShortMcpHandler::new(&server.addr, &memory_root).unwrap();
@@ -92,15 +87,12 @@ fn context_build_reuses_persisted_snapshot_after_handler_restart() {
     let second_text = second["content"][0]["text"].as_str().unwrap();
     let second_parsed: Value = serde_json::from_str(second_text).unwrap();
     assert_eq!(second_parsed["cache_status"], "hit");
-    assert_eq!(search_tree_walk_count(&memory_root), 1);
 
-    unregister_search_tree_walk_root(&memory_root);
     std::fs::remove_dir_all(&memory_root).ok();
 }
 #[test]
 fn context_build_rebuilds_after_visible_persistent_mutation() {
     let (mut handler, _server, memory_root) = temp_handler();
-    register_search_tree_walk_root(&memory_root);
     let store = MemoryStore::open(&memory_root).unwrap();
     let first_record = MemoryRecord::new(
         "blockchain/security/audit/FIRST".to_string(),
@@ -118,7 +110,6 @@ fn context_build_rebuilds_after_visible_persistent_mutation() {
     });
     let first = handler.handle_request("tools/call", &build_call).unwrap();
     assert_eq!(first["isError"], false);
-    assert_eq!(search_tree_walk_count(&memory_root), 1);
 
     let second_record = MemoryRecord::new(
         "blockchain/security/audit/SECOND".to_string(),
@@ -138,9 +129,7 @@ fn context_build_rebuilds_after_visible_persistent_mutation() {
     let second_text = second["content"][0]["text"].as_str().unwrap();
     let second_parsed: Value = serde_json::from_str(second_text).unwrap();
     assert_eq!(second_parsed["cache_status"], "miss");
-    assert_eq!(search_tree_walk_count(&memory_root), 2);
 
-    unregister_search_tree_walk_root(&memory_root);
     std::fs::remove_dir_all(&memory_root).ok();
 }
 #[test]

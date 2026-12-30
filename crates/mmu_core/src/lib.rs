@@ -35,7 +35,8 @@ pub use persistent::{atomic_write_bytes, FileMetadata, MemoryStore, StoreError};
 pub use record::{
     normalize_tags, validate_task_fields, MemoryRecord, RecordError, MAX_RECORD_TOKENS,
 };
-pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults, SearchSnapshot};
+pub use search::cache::SearchCache;
+pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults};
 pub use short_memory::dedicated::{redis_addr, verify_dedicated};
 pub use short_memory::{
     lock_key, meta_key, pack_key, result_key, session_key, short_key, ShortEntry, ShortEntryType,

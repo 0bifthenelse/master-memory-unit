@@ -67,18 +67,18 @@ impl ShortMcpHandler {
         let lookup_key = compute_cache_key(&normalized_query, namespace_filter, tag_filter);
         let redis_key = pack_key(&lookup_key);
 
-        let index = self.fresh_search_state()?;
+        let (index, _, _) = self.search.fresh(&self.store, &self.policy)?;
 
         if let Some(entry) = self.redis.get(&redis_key).map_err(|e| e.to_string())? {
             if let Some(pack) = ContextPack::parse(&entry.content) {
-                if pack.is_fresh(&index) {
+                if pack.is_fresh(index) {
                     return Ok(context_pack_response(&pack, "hit"));
                 }
             }
         }
 
         let pack = build_context_pack(
-            &index,
+            index,
             &query,
             tag_filter,
             namespace_filter,

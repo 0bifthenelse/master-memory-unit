@@ -1,15 +1,9 @@
 use mmu_core::{
     ActivityEventType, ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy,
-    SearchIndex, SearchSnapshot, ShortMemoryClient,
+    SearchCache, ShortMemoryClient,
 };
 use serde_json::{json, Value};
-use std::fs;
 use std::io::{self, BufRead, Write};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-#[cfg(test)]
-use std::path::Path;
 
 mod context_packs;
 mod entries;
@@ -19,45 +13,9 @@ mod tool_defs;
 #[cfg(test)]
 mod tests;
 
-#[cfg(test)]
-static CANONICAL_SEARCH_TREE_WALKS: Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
-    Mutex::new(std::collections::BTreeMap::new());
-
-#[cfg(test)]
-fn register_search_tree_walk_root(root: &Path) {
-    CANONICAL_SEARCH_TREE_WALKS
-        .lock()
-        .expect("tree walk counter poisoned")
-        .insert(root.to_path_buf(), 0);
-}
-
-#[cfg(test)]
-fn unregister_search_tree_walk_root(root: &Path) {
-    CANONICAL_SEARCH_TREE_WALKS
-        .lock()
-        .expect("tree walk counter poisoned")
-        .remove(root);
-}
-
-#[cfg(test)]
-fn search_tree_walk_count(root: &Path) -> usize {
-    CANONICAL_SEARCH_TREE_WALKS
-        .lock()
-        .expect("tree walk counter poisoned")
-        .get(root)
-        .copied()
-        .unwrap_or(0)
-}
-
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-short-memory-unit";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-#[derive(Default)]
-struct SearchState {
-    index: Option<Arc<SearchIndex>>,
-    generation: u64,
-}
 
 pub struct ShortMcpHandler {
     redis: ShortMemoryClient,
@@ -65,8 +23,7 @@ pub struct ShortMcpHandler {
     policy: PathPolicy,
     publisher: ActivityPublisher,
     op_gen: OpIdGen,
-    search_state: Mutex<SearchState>,
-    search_rebuild_lock: Mutex<()>,
+    search: SearchCache,
 }
 
 impl ShortMcpHandler {
@@ -82,103 +39,8 @@ impl ShortMcpHandler {
             policy,
             publisher,
             op_gen: OpIdGen::new(),
-            search_state: Mutex::new(SearchState::default()),
-            search_rebuild_lock: Mutex::new(()),
+            search: SearchCache::default(),
         })
-    }
-
-    fn wait_for_clean_search(&self) -> Result<(), String> {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while self
-            .store
-            .search_dirty_token_count()
-            .map_err(|error| error.to_string())?
-            != 0
-        {
-            if Instant::now() >= deadline {
-                return Err("SEARCH_INDEX_BUSY".to_string());
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        Ok(())
-    }
-
-    fn publish_search_state(&self, index: Arc<SearchIndex>, generation: u64) {
-        let mut state = self.search_state.lock().expect("search state poisoned");
-        state.index = Some(index);
-        state.generation = generation;
-    }
-
-    fn fresh_search_state(&self) -> Result<Arc<SearchIndex>, String> {
-        self.wait_for_clean_search()?;
-        let generation = self
-            .store
-            .search_generation()
-            .map_err(|error| error.to_string())?;
-        {
-            let state = self.search_state.lock().expect("search state poisoned");
-            if state.generation == generation {
-                if let Some(index) = state.index.clone() {
-                    return Ok(index);
-                }
-            }
-        }
-
-        let _rebuild_guard = self
-            .search_rebuild_lock
-            .lock()
-            .expect("search rebuild lock poisoned");
-        self.wait_for_clean_search()?;
-
-        for _attempt in 0..3 {
-            let generation = self
-                .store
-                .search_generation()
-                .map_err(|error| error.to_string())?;
-            {
-                let state = self.search_state.lock().expect("search state poisoned");
-                if state.generation == generation {
-                    if let Some(index) = state.index.clone() {
-                        return Ok(index);
-                    }
-                }
-            }
-
-            let search_dir = self.store.root().join("internal").join("search");
-            if let Ok(snapshot) = SearchSnapshot::load(&search_dir) {
-                if snapshot.generation == generation {
-                    let index = Arc::new(snapshot.index);
-                    self.publish_search_state(index.clone(), generation);
-                    return Ok(index);
-                }
-            }
-
-            #[cfg(test)]
-            if let Some(count) = CANONICAL_SEARCH_TREE_WALKS
-                .lock()
-                .expect("tree walk counter poisoned")
-                .get_mut(self.store.root())
-            {
-                *count += 1;
-            }
-            let index = SearchIndex::build_from_store_with_policy(&self.store, &self.policy)
-                .map_err(|error| error.to_string())?;
-            let after = self
-                .store
-                .search_generation()
-                .map_err(|error| error.to_string())?;
-            if after != generation {
-                continue;
-            }
-            fs::create_dir_all(&search_dir).map_err(|error| error.to_string())?;
-            SearchSnapshot::new(generation, index.clone())
-                .save(&search_dir)
-                .map_err(|error| error.to_string())?;
-            let index = Arc::new(index);
-            self.publish_search_state(index.clone(), generation);
-            return Ok(index);
-        }
-        Err("SEARCH_INDEX_BUSY".to_string())
     }
 }
 

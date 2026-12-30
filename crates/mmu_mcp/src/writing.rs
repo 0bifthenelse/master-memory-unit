@@ -1,7 +1,7 @@
 //! Record writes, appends, updates and incremental index maintenance.
 use crate::arguments::arg_str;
-use crate::searching::search_visible;
 use crate::tasks::task_args;
+use mmu_core::search::cache::search_visible;
 use mmu_core::{
     normalize_record_input, normalize_tags, update_index_for_record, MemoryRecord,
     NormalizedRecordInput,
@@ -29,7 +29,7 @@ struct RevisionedWrite {
 }
 
 impl crate::McpHandler {
-    pub(crate) fn tool_memory_write(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_write(&mut self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
         let summary = arg_str(args, "summary")?;
@@ -113,7 +113,7 @@ impl crate::McpHandler {
         }))
     }
 
-    fn apply_revisioned_write(&self, params: RevisionedWrite) -> Result<Value, String> {
+    fn apply_revisioned_write(&mut self, params: RevisionedWrite) -> Result<Value, String> {
         let RevisionedWrite {
             path,
             expected_revision,
@@ -166,7 +166,7 @@ impl crate::McpHandler {
         }
     }
 
-    pub(crate) fn tool_memory_append(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_append(&mut self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
         let text = arg_str(args, "text")?;
@@ -198,7 +198,7 @@ impl crate::McpHandler {
         })
     }
 
-    pub(crate) fn tool_memory_update(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_update(&mut self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
         let content = arg_str(args, "content")?;
@@ -246,7 +246,7 @@ impl crate::McpHandler {
     /// search delta. `expected_bumps` defaults to one generation advance when
     /// any change is search-visible.
     pub(crate) fn after_mutation(
-        &self,
+        &mut self,
         g_before: u64,
         index_paths: &[&str],
         changes: Vec<(String, Option<MemoryRecord>)>,
@@ -257,7 +257,8 @@ impl crate::McpHandler {
         }
         let expected = expected_bumps
             .unwrap_or_else(|| u64::from(index_paths.iter().any(|path| search_visible(path))));
-        self.apply_search_delta(g_before, expected, changes);
+        self.search
+            .apply_changes(&self.store, g_before, expected, changes);
         Ok(())
     }
 }

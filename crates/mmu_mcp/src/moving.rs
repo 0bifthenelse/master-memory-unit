@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 impl crate::McpHandler {
-    pub(crate) fn tool_memory_move(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_move(&mut self, args: &Value) -> Result<Value, String> {
         let from_path = arg_str(args, "from_path")?;
         self.check_not_reserved(&from_path)?;
         let to_path = arg_str(args, "to_path")?;
@@ -57,7 +57,7 @@ impl crate::McpHandler {
         }))
     }
 
-    pub(crate) fn tool_memory_delete(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_delete(&mut self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
 
@@ -81,7 +81,7 @@ impl crate::McpHandler {
         }))
     }
 
-    pub(crate) fn tool_memory_restore(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_restore(&mut self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
         let trashed_str = format!("trash/{path}");
@@ -104,7 +104,7 @@ impl crate::McpHandler {
         }))
     }
 
-    pub(crate) fn tool_memory_purge(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_purge(&mut self, args: &Value) -> Result<Value, String> {
         let trashed_path = arg_str(args, "trashed_path")?;
         self.check_not_reserved(&trashed_path)?;
         let confirm = args

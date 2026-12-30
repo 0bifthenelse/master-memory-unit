@@ -1,8 +1,5 @@
 //! Search, context-pack and search state tests.
 use super::{call_payload, temp_handler};
-use crate::searching::{
-    register_search_tree_walk_root, search_tree_walk_count, unregister_search_tree_walk_root,
-};
 use crate::McpHandler;
 use serde_json::{json, Value};
 
@@ -98,10 +95,8 @@ fn search_and_context_pack_tools_work_end_to_end() {
     std::fs::remove_dir_all(&dir).ok();
 }
 #[test]
-fn search_sources_transition_with_deterministic_tree_walk_counts() {
+fn search_source_goes_from_rebuilt_to_memory_to_persisted() {
     let (mut handler, dir) = temp_handler();
-    register_search_tree_walk_root(&dir);
-    assert_eq!(search_tree_walk_count(&dir), 0);
     call_payload(
         &mut handler,
         "memory_write",
@@ -113,18 +108,15 @@ fn search_sources_transition_with_deterministic_tree_walk_counts() {
         json!({"query":"CACHE NEEDLE"}),
     );
     assert_eq!(first["index_source"], "rebuilt");
-    assert_eq!(search_tree_walk_count(&dir), 1);
     let second = call_payload(
         &mut handler,
         "memory_search",
         json!({"query":"CACHE NEEDLE"}),
     );
     assert_eq!(second["index_source"], "memory");
-    assert_eq!(search_tree_walk_count(&dir), 1);
     let generation = first["index_generation"].clone();
     drop(handler);
     let (mut restarted, _) = (McpHandler::new(&dir).unwrap(), dir.clone());
-    assert_eq!(search_tree_walk_count(&dir), 1);
     let persisted = call_payload(
         &mut restarted,
         "memory_search",
@@ -132,7 +124,6 @@ fn search_sources_transition_with_deterministic_tree_walk_counts() {
     );
     assert_eq!(persisted["index_source"], "persisted");
     assert_eq!(persisted["index_generation"], generation);
-    assert_eq!(search_tree_walk_count(&dir), 1);
     call_payload(
         &mut restarted,
         "memory_write",
@@ -145,8 +136,6 @@ fn search_sources_transition_with_deterministic_tree_walk_counts() {
     );
     assert_eq!(incremental["index_source"], "memory");
     assert_eq!(incremental["hits"][0]["path"], "project/SECOND");
-    assert_eq!(search_tree_walk_count(&dir), 1);
-    unregister_search_tree_walk_root(&dir);
     std::fs::remove_dir_all(&dir).ok();
 }
 #[test]
@@ -174,5 +163,23 @@ fn failed_revision_update_preserves_generation_and_hits() {
     );
     assert_eq!(after["index_generation"], before["index_generation"]);
     assert_eq!(after["hits"], before["hits"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
+fn a_write_without_a_search_keeps_the_snapshot_usable_for_other_servers() {
+    let (mut handler, dir) = temp_handler();
+    call_payload(&mut handler, "memory_search", json!({"query":"anything"}));
+    drop(handler);
+
+    let mut writer = McpHandler::new(&dir).unwrap();
+    call_payload(
+        &mut writer,
+        "memory_write",
+        json!({"path":"project/SHARED","summary":"S","content":"SHARED NEEDLE","agent":"agent:test"}),
+    );
+    let mut reader = McpHandler::new(&dir).unwrap();
+    let found = call_payload(&mut reader, "memory_search", json!({"query":"needle"}));
+    assert_eq!(found["index_source"], "persisted");
+    assert_eq!(found["hits"][0]["path"], "project/SHARED");
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -17,14 +17,12 @@ mod tests;
 use crate::activity_events::activity_for_start;
 use crate::arguments::canonicalize_path_args;
 use crate::last_read::LastReadTracker;
-use crate::searching::SearchState;
 use mmu_core::rpc::serve_stdio;
-use mmu_core::{ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy};
+use mmu_core::{ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy, SearchCache};
 use serde_json::{json, Value};
 use std::env;
 use std::io;
 use std::path::PathBuf;
-use std::sync::Mutex;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-memory-unit";
@@ -36,10 +34,7 @@ pub struct McpHandler {
     publisher: ActivityPublisher,
     op_gen: OpIdGen,
     last_read: LastReadTracker,
-    search_state: Mutex<SearchState>,
-    /// Serializes the scan-and-publish phase.  Readers use the immutable
-    /// process-local snapshot without taking this lock.
-    search_rebuild_lock: Mutex<()>,
+    search: SearchCache,
 }
 impl McpHandler {
     pub fn new(root: impl Into<PathBuf>) -> Result<Self, mmu_core::StoreError> {
@@ -53,8 +48,7 @@ impl McpHandler {
             publisher,
             op_gen: OpIdGen::new(),
             last_read: LastReadTracker::default(),
-            search_state: Mutex::new(SearchState::default()),
-            search_rebuild_lock: Mutex::new(()),
+            search: SearchCache::default(),
         })
     }
 
@@ -93,10 +87,12 @@ impl McpHandler {
         }
         let request_sequence = self.last_read.begin_request();
         let start_paths = activity_for_start(name, args);
+        // The scopes borrow a copy, because the tools below change the handler.
+        let publisher = self.publisher.clone();
         let _scopes: Vec<ActivityScope> = start_paths
             .iter()
             .map(|(event_type, path)| {
-                ActivityScope::begin(&self.publisher, &self.op_gen, *event_type, path)
+                ActivityScope::begin(&publisher, &self.op_gen, *event_type, path)
             })
             .collect();
 

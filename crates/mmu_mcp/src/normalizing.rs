@@ -9,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 impl crate::McpHandler {
-    pub(crate) fn tool_memory_normalize(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_normalize(&mut self, args: &Value) -> Result<Value, String> {
         let action = arg_str(args, "action")?;
         if !matches!(action.as_str(), "dry_run" | "apply" | "recover") {
             return Err("action must be one of dry_run, apply, recover".to_string());

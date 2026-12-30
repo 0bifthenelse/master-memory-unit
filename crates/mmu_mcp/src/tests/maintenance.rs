@@ -1,6 +1,7 @@
 //! Maintenance tool tests: prune, validate, reindex and leak audit.
-use super::temp_handler;
-use mmu_core::{regenerate_index, SearchSnapshot};
+use super::{call_payload, temp_handler};
+use crate::McpHandler;
+use mmu_core::regenerate_index;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -120,10 +121,11 @@ fn reindex_rebuilds_stale_aggregates_and_search_snapshot() {
     let text = result["content"][0]["text"].as_str().unwrap();
     let parsed: Value = serde_json::from_str(text).unwrap();
     assert_eq!(parsed["indexed_paths"], 1);
-    let search_dir = dir.join("internal").join("search");
-    let snapshot = SearchSnapshot::load(&search_dir).unwrap();
-    assert_eq!(snapshot.generation, parsed["generation"].as_u64().unwrap());
-    assert_eq!(snapshot.index.paths.len(), 1);
+    let mut restarted = McpHandler::new(&dir).unwrap();
+    let found = call_payload(&mut restarted, "memory_search", json!({"query": "needle"}));
+    assert_eq!(found["index_source"], "persisted");
+    assert_eq!(found["index_generation"], parsed["generation"]);
+    assert_eq!(found["hits"][0]["path"], "a/RECORD");
     std::fs::remove_dir_all(&dir).ok();
 }
 #[test]

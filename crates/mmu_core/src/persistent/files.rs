@@ -46,8 +46,7 @@ pub(super) fn enforce_dir_permissions(root: &Path, dir: &Path) {
 
 /// Top-level directories that hold non-memory project content (canonical
 /// source, build output, executables) rather than confined memory records.
-/// Matches the skip list `SearchIndex::build_from_store` and
-/// `tool_memory_validate` already use, since `unit/bin` holds this
+/// Matches the skip list `tool_memory_validate` already uses, since `unit/bin` holds this
 /// project's own binaries; forcing 0600 on them would strip their execute
 /// bit and break the very tools that enforce this policy.
 const NON_MEMORY_TOP_LEVEL_DIRS: &[&str] = &["unit"];

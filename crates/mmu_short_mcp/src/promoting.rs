@@ -47,12 +47,16 @@ impl ShortMcpHandler {
             normalize_tags(&tags),
             normalized.content.clone(),
         );
+        let generation = self.store.search_generation().unwrap_or(u64::MAX);
         self.store
             .write_record_atomic(Path::new(&persistent_path), &record)
             .map_err(|e| e.to_string())?;
 
         update_index_for_record(&self.store, Path::new(&persistent_path))
             .map_err(|e| e.to_string())?;
+        let change = vec![(persistent_path, Some(record.clone()))];
+        self.search
+            .apply_changes(&self.store, generation, 1, change);
 
         Ok(json!({
             "redis_key": redis_key,

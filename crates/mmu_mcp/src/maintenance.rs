@@ -1,15 +1,15 @@
 //! Prune, validate, reindex and leak-audit tools and their directory walkers.
 use crate::arguments::arg_str;
-use mmu_core::{regenerate_index, MemoryRecord, MemoryStore, SearchIndex, SearchSnapshot};
+use mmu_core::search::cache::wait_for_clean_search;
+use mmu_core::{regenerate_index, MemoryRecord, MemoryStore};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
-use std::sync::Arc;
 
 const ABANDONED_LOCK_MAX_AGE_SECONDS: u64 = 300;
 
 impl crate::McpHandler {
-    pub(crate) fn tool_memory_prune_empty(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_prune_empty(&mut self, args: &Value) -> Result<Value, String> {
         let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
         self.check_namespace_not_reserved(namespace)?;
         let confirm = args
@@ -85,19 +85,14 @@ impl crate::McpHandler {
         }))
     }
 
-    pub(crate) fn tool_memory_reindex(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_reindex(&mut self, args: &Value) -> Result<Value, String> {
         let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
         self.check_namespace_not_reserved(namespace)?;
 
-        let _rebuild_guard = self
-            .search_rebuild_lock
-            .lock()
-            .expect("search rebuild lock poisoned");
-        self.wait_for_clean_search()?;
+        wait_for_clean_search(&self.store)?;
         let recovered_locks =
             mmu_core::recover_abandoned_locks(&self.store, ABANDONED_LOCK_MAX_AGE_SECONDS)
                 .unwrap_or(0);
-        let search_dir = self.store.root().join("internal").join("search");
 
         for _attempt in 0..3 {
             let generation = self
@@ -105,34 +100,12 @@ impl crate::McpHandler {
                 .search_generation()
                 .map_err(|error| error.to_string())?;
             rebuild_indexes_recursive(&self.store, self.store.root(), Path::new(""))?;
-            let search_index = SearchIndex::build_from_store_with_policy(&self.store, &self.policy)
-                .map_err(|error| error.to_string())?;
-            if self
-                .store
-                .search_generation()
-                .map_err(|error| error.to_string())?
-                != generation
-            {
+            let Some(index) = self.search.rebuild(&self.store, &self.policy, generation)? else {
                 continue;
-            }
-            self.wait_for_clean_search()?;
-            if self
-                .store
-                .search_generation()
-                .map_err(|error| error.to_string())?
-                != generation
-            {
-                continue;
-            }
-            fs::create_dir_all(&search_dir).map_err(|error| error.to_string())?;
-            SearchSnapshot::new(generation, search_index.clone())
-                .save(&search_dir)
-                .map_err(|error| error.to_string())?;
-            let search_index = Arc::new(search_index);
-            self.publish_search_state(search_index.clone(), generation, "rebuilt");
+            };
             return Ok(json!({
                 "namespace": namespace,
-                "indexed_paths": search_index.paths.len(),
+                "indexed_paths": index.len(),
                 "generation": generation,
                 "recovered_abandoned_locks": recovered_locks,
                 "action": "reindexed",

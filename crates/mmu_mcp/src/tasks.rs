@@ -7,7 +7,7 @@ pub(crate) const TASK_CLEANUP_STAMP: &str = "TASK_CLEANUP_LAST";
 const TASK_CLEANUP_INTERVAL_SECONDS: i64 = 24 * 3600;
 
 impl crate::McpHandler {
-    pub(crate) fn tool_memory_task_cleanup(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_task_cleanup(&mut self, args: &Value) -> Result<Value, String> {
         let dry_run = args
             .get("dry_run")
             .and_then(Value::as_bool)
@@ -18,13 +18,12 @@ impl crate::McpHandler {
     /// Finds expired task records and, unless `dry_run`, moves them to trash.
     /// Records under a top-level directory that owns its own `internal/`
     /// (a nested store) are left to that store's process.
-    fn task_cleanup(&self, dry_run: bool) -> Result<Value, String> {
-        let (index, _, _) = self.fresh_search_state()?;
+    fn task_cleanup(&mut self, dry_run: bool) -> Result<Value, String> {
+        let (index, _, _) = self.search.fresh(&self.store, &self.policy)?;
         let now = time::OffsetDateTime::now_utc();
         let root = self.store.root();
         let expired: Vec<(String, String, String, &'static str)> = index
-            .paths
-            .values()
+            .records()
             .filter(|meta| meta.record_type == "TASK")
             .filter(|meta| {
                 let first = meta.path.split('/').next().unwrap_or_default();
@@ -81,7 +80,7 @@ impl crate::McpHandler {
 
     /// Runs the task cleanup at most once per 24h, tracked by a stamp file.
     /// Failures are logged and never change the triggering tool's result.
-    pub(crate) fn run_periodic_task_cleanup(&self) {
+    pub(crate) fn run_periodic_task_cleanup(&mut self) {
         let internal = self.store.root().join("internal");
         let stamp = fs::read_to_string(internal.join(TASK_CLEANUP_STAMP)).ok();
         if !mmu_core::record::rfc3339_stale(stamp.as_deref(), TASK_CLEANUP_INTERVAL_SECONDS) {

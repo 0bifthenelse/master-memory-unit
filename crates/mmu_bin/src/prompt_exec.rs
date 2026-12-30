@@ -3,7 +3,7 @@ use mmu_core::index::{regenerate_index, update_index_and_ancestors};
 use mmu_core::path_policy::PathPolicy;
 use mmu_core::persistent::MemoryStore;
 use mmu_core::record::MemoryRecord;
-use mmu_core::search::SearchIndex;
+use mmu_core::search::cache::SearchCache;
 use mmu_core::short_memory::{dedicated::redis_addr, ShortMemoryClient};
 use std::path::Path;
 
@@ -183,15 +183,23 @@ Deterministic commands (no AI, no generated answers):
   exit
 ";
 
-fn build_search_index(store: &MemoryStore) -> SearchIndex {
-    {
-        let policy = PathPolicy::new(store.root());
-        SearchIndex::build_from_store_with_policy(store, &policy).unwrap_or_default()
-    }
+/// Adds a change of this process to the saved search index, so the next search does not read every record.
+fn save_search_change(
+    store: &MemoryStore,
+    generation: u64,
+    path: &str,
+    record: Option<MemoryRecord>,
+) {
+    let change = vec![(path.to_string(), record)];
+    SearchCache::default().apply_changes(store, generation, 1, change);
 }
 
 fn search_response(store: &MemoryStore, query: &str) -> PromptResponse {
-    let index = build_search_index(store);
+    let mut search = SearchCache::default();
+    let index = match search.fresh(store, &PathPolicy::new(store.root())) {
+        Ok((index, _, _)) => index,
+        Err(e) => return PromptResponse::Error(e),
+    };
     let results = index.search_ranked(query, None, None, MAX_HITS, 0);
     if results.hits.is_empty() {
         return PromptResponse::NoMatch {
@@ -218,6 +226,7 @@ fn search_response(store: &MemoryStore, query: &str) -> PromptResponse {
 /// deterministic local retrieval and mutation primitives.
 /// Search-shaped commands that find nothing return `NoMatch` explicitly.
 pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptResponse {
+    let generation = || store.search_generation().unwrap_or(u64::MAX);
     match cmd {
         PromptCommand::List { namespace } => match regenerate_index(store, Path::new(namespace)) {
             Ok(index) => PromptResponse::Listing {
@@ -311,8 +320,10 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                 Vec::new(),
                 content.clone(),
             );
+            let before = generation();
             match store.write_record_atomic(Path::new(&path), &record) {
                 Ok(()) => {
+                    save_search_change(store, before, &path, Some(record.clone()));
                     let dir = Path::new(&path).parent().unwrap_or(Path::new(""));
                     if let Err(e) = update_index_and_ancestors(store, dir) {
                         return PromptResponse::Error(e.to_string());
@@ -336,6 +347,7 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                 }
             };
             let new_content = format!("{}{}", current.content, content);
+            let before = generation();
             match store.write_with_expected_revision(
                 Path::new(path),
                 current.revision,
@@ -343,6 +355,7 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                 PROMPT_AGENT,
             ) {
                 Ok(record) => {
+                    save_search_change(store, before, path, Some(record.clone()));
                     let dir = Path::new(path).parent().unwrap_or(Path::new(""));
                     if let Err(e) = update_index_and_ancestors(store, dir) {
                         return PromptResponse::Error(e.to_string());
@@ -356,42 +369,52 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                 Err(e) => PromptResponse::Error(e.to_string()),
             }
         }
-        PromptCommand::Forget { path } => match store.trash_record(Path::new(path)) {
-            Ok(trashed) => {
-                let trashed_str = trashed.to_string_lossy().to_string();
-                let source_dir = Path::new(path).parent().unwrap_or(Path::new(""));
-                let trash_dir = trashed.parent().unwrap_or(Path::new("")).to_path_buf();
-                if let Err(e) = update_index_and_ancestors(store, source_dir) {
-                    return PromptResponse::Error(e.to_string());
+        PromptCommand::Forget { path } => {
+            let before = generation();
+            match store.trash_record(Path::new(path)) {
+                Ok(trashed) => {
+                    save_search_change(store, before, path, None);
+                    let trashed_str = trashed.to_string_lossy().to_string();
+                    let source_dir = Path::new(path).parent().unwrap_or(Path::new(""));
+                    let trash_dir = trashed.parent().unwrap_or(Path::new("")).to_path_buf();
+                    if let Err(e) = update_index_and_ancestors(store, source_dir) {
+                        return PromptResponse::Error(e.to_string());
+                    }
+                    if let Err(e) = update_index_and_ancestors(store, &trash_dir) {
+                        return PromptResponse::Error(e.to_string());
+                    }
+                    PromptResponse::Trashed {
+                        path: path.clone(),
+                        trashed_path: trashed_str,
+                    }
                 }
-                if let Err(e) = update_index_and_ancestors(store, &trash_dir) {
-                    return PromptResponse::Error(e.to_string());
-                }
-                PromptResponse::Trashed {
-                    path: path.clone(),
-                    trashed_path: trashed_str,
-                }
+                Err(_) => PromptResponse::NoMatch {
+                    query: path.clone(),
+                },
             }
-            Err(_) => PromptResponse::NoMatch {
-                query: path.clone(),
-            },
-        },
-        PromptCommand::Restore { path } => match store.restore_record(Path::new(path)) {
-            Ok(()) => {
-                let dest_dir = Path::new(path).parent().unwrap_or(Path::new(""));
-                let trash_dir = Path::new("trash").join(dest_dir);
-                if let Err(e) = update_index_and_ancestors(store, dest_dir) {
-                    return PromptResponse::Error(e.to_string());
+        }
+        PromptCommand::Restore { path } => {
+            let before = generation();
+            match store.restore_record(Path::new(path)) {
+                Ok(()) => {
+                    if let Ok(record) = store.read_record(Path::new(path)) {
+                        save_search_change(store, before, path, Some(record));
+                    }
+                    let dest_dir = Path::new(path).parent().unwrap_or(Path::new(""));
+                    let trash_dir = Path::new("trash").join(dest_dir);
+                    if let Err(e) = update_index_and_ancestors(store, dest_dir) {
+                        return PromptResponse::Error(e.to_string());
+                    }
+                    if let Err(e) = update_index_and_ancestors(store, &trash_dir) {
+                        return PromptResponse::Error(e.to_string());
+                    }
+                    PromptResponse::Restored { path: path.clone() }
                 }
-                if let Err(e) = update_index_and_ancestors(store, &trash_dir) {
-                    return PromptResponse::Error(e.to_string());
-                }
-                PromptResponse::Restored { path: path.clone() }
+                Err(_) => PromptResponse::NoMatch {
+                    query: path.clone(),
+                },
             }
-            Err(_) => PromptResponse::NoMatch {
-                query: path.clone(),
-            },
-        },
+        }
         PromptCommand::Help => PromptResponse::Help(HELP_TEXT.to_string()),
         PromptCommand::Exit => PromptResponse::Help(String::new()),
         PromptCommand::Unrecognized { raw } => {

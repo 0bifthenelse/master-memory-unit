@@ -55,8 +55,7 @@ pub fn compute_cache_key(
 
 pub fn compute_dependency_fingerprint(index: &SearchIndex) -> String {
     let mut parts: Vec<String> = index
-        .paths
-        .values()
+        .records()
         .map(|meta| format!("{}:{}:{}", meta.path, meta.revision, meta.content_sha256))
         .collect();
     parts.sort();
@@ -278,6 +277,7 @@ impl ContextPack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::path_policy::PathPolicy;
     use crate::persistent::MemoryStore;
     use crate::record::MemoryRecord;
     use std::path::PathBuf;
@@ -315,7 +315,9 @@ mod tests {
             &["security"],
             "ATTACKER RE-ENTERS WITHDRAW BEFORE BALANCE UPDATE",
         );
-        let index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let index =
+            SearchIndex::build_from_store_with_policy(&store, &PathPolicy::new(store.root()))
+                .unwrap();
 
         let pack = build_context_pack(&index, "reentrancy withdraw", None, None, 500, 10);
         assert_eq!(pack.chunks.len(), 1);
@@ -335,7 +337,9 @@ mod tests {
         for i in 0..20 {
             seed(&store, &format!("a/RECORD_{i}"), &[], &"NEEDLE ".repeat(50));
         }
-        let index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let index =
+            SearchIndex::build_from_store_with_policy(&store, &PathPolicy::new(store.root()))
+                .unwrap();
         let pack = build_context_pack(&index, "needle", None, None, 60, 20);
         assert!(pack.estimated_tokens <= 60 || pack.chunks.len() == 1);
         std::fs::remove_dir_all(&dir).ok();
@@ -354,7 +358,9 @@ mod tests {
     fn pack_round_trips_through_serialize_and_parse() {
         let (store, dir) = temp_store();
         seed(&store, "a/RECORD", &["tag1"], "SEARCHABLE BODY TEXT HERE");
-        let index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let index =
+            SearchIndex::build_from_store_with_policy(&store, &PathPolicy::new(store.root()))
+                .unwrap();
         let pack = build_context_pack(&index, "searchable", None, None, 500, 10);
 
         let serialized = pack.serialize();
@@ -367,7 +373,9 @@ mod tests {
     fn pack_freshness_detects_stale_revision() {
         let (store, dir) = temp_store();
         seed(&store, "a/RECORD", &[], "STABLE CONTENT FOR FRESHNESS TEST");
-        let index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let index =
+            SearchIndex::build_from_store_with_policy(&store, &PathPolicy::new(store.root()))
+                .unwrap();
         let pack = build_context_pack(&index, "stable content", None, None, 500, 10);
         assert!(pack.is_fresh(&index));
 
@@ -379,7 +387,9 @@ mod tests {
                 "agent:pi",
             )
             .unwrap();
-        let updated_index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let updated_index =
+            SearchIndex::build_from_store_with_policy(&store, &PathPolicy::new(store.root()))
+                .unwrap();
         assert!(!pack.is_fresh(&updated_index));
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -389,7 +399,9 @@ mod tests {
         let (store, dir) = temp_store();
         seed(&store, "a/ONE", &[], "DUPLICATE PAYLOAD TEXT NEEDLE");
         seed(&store, "a/TWO", &[], "DUPLICATE PAYLOAD TEXT NEEDLE");
-        let index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let index =
+            SearchIndex::build_from_store_with_policy(&store, &PathPolicy::new(store.root()))
+                .unwrap();
         let pack = build_context_pack(&index, "duplicate payload", None, None, 5000, 10);
         assert_eq!(pack.chunks.len(), 1);
         std::fs::remove_dir_all(&dir).ok();
@@ -399,7 +411,9 @@ mod tests {
     fn save_and_load_round_trip() {
         let (store, dir) = temp_store();
         seed(&store, "a/RECORD", &[], "LOADABLE PACK CONTENT");
-        let index = SearchIndex::build_from_store(&store, &[]).unwrap();
+        let index =
+            SearchIndex::build_from_store_with_policy(&store, &PathPolicy::new(store.root()))
+                .unwrap();
         let pack = build_context_pack(&index, "loadable", None, None, 500, 10);
 
         let pack_dir = dir.join("internal_context_test");
