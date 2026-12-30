@@ -48,7 +48,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_search",
-                "description": "Finds records by words in path, summary, tags and text, and returns matching lines. Singular, plural and word beginnings match.",
+                "description": "Finds records by words in path, summary, tags and text, and returns matching lines. Other forms, typing errors and synonyms match. \"Quoted words\" must occur in a row.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -79,11 +79,12 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_read",
-                "description": "Reads one record.",
+                "description": "Reads one record, or several with paths.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "path": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}, "description": "Up to 20 records in one call"},
                         "metadata_only": {"type": "boolean", "default": false},
                         "summary_only": {"type": "boolean", "default": false},
                         "max_bytes": {"type": "integer"},
@@ -91,7 +92,7 @@ impl crate::McpHandler {
                         "cursor": {"type": "integer", "default": 0},
                         "expected_revision": {"type": "integer"}
                     },
-                    "required": ["path"]
+                    "required": []
                 }
             }),
             json!({

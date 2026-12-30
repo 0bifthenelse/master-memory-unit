@@ -13,6 +13,15 @@ impl crate::McpHandler {
     }
 }
 
+fn read_events<'a>(paths: impl Iterator<Item = &'a Value>) -> Vec<(ActivityEventType, String)> {
+    paths
+        .map(|path| {
+            let path = path.as_str().unwrap_or_default();
+            (ActivityEventType::Read, path.to_string())
+        })
+        .collect()
+}
+
 /// Pure helper: given a tool name, its arguments, and the success payload,
 /// return the activity events that should be published.
 pub(crate) fn activity_for_success(
@@ -21,10 +30,10 @@ pub(crate) fn activity_for_success(
     payload: &Value,
 ) -> Vec<(ActivityEventType, String)> {
     match name {
-        "memory_read" => {
-            let path = payload.get("path").and_then(Value::as_str).unwrap_or("");
-            vec![(ActivityEventType::Read, path.to_string())]
-        }
+        "memory_read" => match payload.get("records").and_then(Value::as_array) {
+            Some(records) => read_events(records.iter().map(|record| &record["path"])),
+            None => read_events([&payload["path"]].into_iter()),
+        },
         "memory_search" => {
             let path = payload
                 .get("hits")
@@ -131,10 +140,10 @@ pub(crate) fn activity_for_success(
 /// execution — only covers tools whose target path(s) are visible up front.
 pub(crate) fn activity_for_start(name: &str, args: &Value) -> Vec<(ActivityEventType, String)> {
     match name {
-        "memory_read" => {
-            let path = args.get("path").and_then(Value::as_str).unwrap_or("");
-            vec![(ActivityEventType::Read, path.to_string())]
-        }
+        "memory_read" => match args.get("paths").and_then(Value::as_array) {
+            Some(paths) => read_events(paths.iter()),
+            None => read_events([&args["path"]].into_iter()),
+        },
         "memory_write" | "memory_append" => {
             let path = args.get("path").and_then(Value::as_str).unwrap_or("");
             vec![(ActivityEventType::Write, path.to_string())]

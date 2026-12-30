@@ -2,20 +2,24 @@
 pub mod cache;
 mod excerpt;
 pub mod likeness;
+mod query;
 mod snapshot;
+mod synonyms;
 mod terms;
 #[cfg(test)]
 mod tests;
+mod typos;
 pub(crate) mod walk;
 
 pub use excerpt::matching_lines;
+pub use synonyms::SYNONYM_FOLDER;
 pub use terms::{for_each_term, unique_terms};
 
 use crate::path_policy::{PathClassification, PathPolicy};
 use crate::persistent::{MemoryStore, StoreError};
 use crate::record::MemoryRecord;
+use query::{parse_query, Finder};
 use std::collections::BTreeMap;
-use std::ops::Bound;
 
 pub const SEARCH_INDEX_FILE_NAME: &str = "SEARCH_INDEX";
 const PATH_BOOST: u32 = 5;
@@ -108,18 +112,17 @@ pub struct SearchIndex {
     ids: BTreeMap<String, u32>,
 }
 
-/// One word of a query that the index knows. A rare word weighs more.
+/// One word of a query, as the words of the index that match it. A rare word weighs more.
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryTerm {
-    text: String,
+    words: Vec<String>,
     weight: f32,
-    is_prefix: bool,
 }
 
 impl QueryTerm {
     /// `word` comes from `for_each_term`.
     fn matches(&self, word: &str) -> bool {
-        word == self.text || (self.is_prefix && word.starts_with(&self.text))
+        self.words.iter().any(|own| own == word)
     }
 }
 
@@ -135,6 +138,16 @@ pub struct SearchResults<'a> {
     pub hits: Vec<SearchHit<'a>>,
     pub next_cursor: Option<usize>,
     pub terms: Vec<QueryTerm>,
+    /// `typed -> found` for each word that replaces a typing error.
+    pub corrected: Vec<String>,
+}
+
+/// What a query found in one record.
+#[derive(Clone, Default)]
+struct Match {
+    parts: u32,
+    quoted_parts: u32,
+    score: f32,
 }
 
 fn add_weight(terms: &mut BTreeMap<Box<str>, Vec<Posting>>, term: &str, record: u32, weight: u32) {
@@ -249,32 +262,8 @@ impl SearchIndex {
         self.records[*self.ids.get(path)? as usize].as_ref()
     }
 
-    /// Records with `word`, each with its weight. When the index lacks the word: records with a word
-    /// that starts with it, and `true`.
-    fn find_term(&self, word: &str) -> (Vec<(u32, f32)>, bool) {
-        if let Some(postings) = self.terms.get(word) {
-            let found = postings.iter().map(|p| (p.record, p.weight as f32));
-            return (found.collect(), false);
-        }
-        let mut weights: BTreeMap<u32, u32> = BTreeMap::new();
-        if word.len() >= MIN_PREFIX_BYTES {
-            let from_word = (Bound::Included(word), Bound::Unbounded);
-            let longer_words = self
-                .terms
-                .range::<str, _>(from_word)
-                .take_while(|(term, _)| term.starts_with(word))
-                .take(MAX_PREFIX_WORDS);
-            for posting in longer_words.flat_map(|(_, postings)| postings) {
-                *weights.entry(posting.record).or_default() += posting.weight;
-            }
-        }
-        let found = weights
-            .into_iter()
-            .map(|(record, weight)| (record, weight as f32 * PREFIX_WEIGHT));
-        (found.collect(), true)
-    }
-
-    /// Ranks records with BM25: most distinct query words first, then the score, then the path.
+    /// Ranks records with BM25: most distinct query parts first, then the score, then the path. A record
+    /// without a quoted part is no hit.
     pub fn search_ranked(
         &self,
         query: &str,
@@ -286,39 +275,56 @@ impl SearchIndex {
         let record_count = self.len() as f32;
         let average_length = self.total_length as f32 / record_count.max(1.0);
         let mut terms = Vec::new();
-        // For each record slot: matched query words and score.
-        let mut scores = vec![(0u32, 0f32); self.records.len()];
-        for text in unique_terms(query) {
-            let (found, is_prefix) = self.find_term(&text);
-            if found.is_empty() {
+        let mut corrected = Vec::new();
+        let parts = parse_query(query);
+        let quoted_count = parts.iter().filter(|part| part.is_quoted).count() as u32;
+        let finder = Finder::new(self, query, namespace_filter);
+        let mut matches = vec![Match::default(); self.records.len()];
+        for part in &parts {
+            let found = finder.find(part);
+            if found.records.is_empty() {
                 continue;
             }
-            let weight = self.word_weight(found.len());
-            for (record, count) in found {
+            let weight = self.word_weight(found.records.len());
+            for (record, count) in found.records {
                 let length = self.lengths[record as usize] as f32;
                 let norm = K1 * (1.0 - B + B * length / average_length);
-                let (matched, score) = &mut scores[record as usize];
-                *matched += 1;
-                *score += weight * count * (K1 + 1.0) / (count + norm);
+                let entry = &mut matches[record as usize];
+                entry.parts += 1;
+                entry.quoted_parts += u32::from(part.is_quoted);
+                entry.score += weight * count * (K1 + 1.0) / (count + norm);
             }
-            terms.push(QueryTerm {
-                text,
-                weight,
-                is_prefix,
-            });
+            if part.is_quoted {
+                // One term for each word, so the line with the whole phrase wins.
+                let weight = weight / found.words.len() as f32;
+                terms.extend(found.words.into_iter().map(|word| QueryTerm {
+                    words: vec![word],
+                    weight,
+                }));
+            } else {
+                terms.push(QueryTerm {
+                    words: found.words,
+                    weight,
+                });
+            }
+            corrected.extend(found.corrected);
         }
 
         let tag_filter = tag_filter.map(str::to_lowercase);
-        let mut ranked: Vec<(&PathMeta, u32, f32)> = scores
+        let mut ranked: Vec<(&PathMeta, u32, f32)> = matches
             .into_iter()
             .zip(&self.records)
-            .filter(|((matched, _), _)| *matched > 0)
-            .filter_map(|((matched, score), meta)| {
+            .filter(|(found, _)| found.parts > 0 && found.quoted_parts == quoted_count)
+            .filter_map(|(found, meta)| {
                 let meta = meta.as_ref()?;
                 let tag_ok = tag_filter
                     .as_deref()
                     .is_none_or(|tag| meta.tags.iter().any(|t| t.to_lowercase() == tag));
-                (tag_ok && meta.is_below(namespace_filter)).then_some((meta, matched, score))
+                (tag_ok && meta.is_below(namespace_filter)).then_some((
+                    meta,
+                    found.parts,
+                    found.score,
+                ))
             })
             .collect();
         ranked.sort_unstable_by(|a, b| {
@@ -339,6 +345,7 @@ impl SearchIndex {
             hits,
             next_cursor: (end < total).then_some(end),
             terms,
+            corrected,
         }
     }
 }

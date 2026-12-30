@@ -81,7 +81,7 @@ Arguments with `?` are optional.
 | `memory_get_index` | `namespace` | Same as `memory_list` |
 | `memory_search` | `query`, `tag_filter?`, `namespace_filter?`, `include_content?`, `max_results?` = 10, `cursor?` | Finds records by words in path, summary, tags and text, and returns the matching lines |
 | `memory_context_pack` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 2000, `max_results?` = 8 | Returns the best records for a query, inside a token budget |
-| `memory_read` | `path`, `metadata_only?`, `summary_only?`, `max_bytes?`, `max_tokens?`, `cursor?`, `expected_revision?` | Reads one record |
+| `memory_read` | `path` or `paths`, `metadata_only?`, `summary_only?`, `max_bytes?`, `max_tokens?`, `cursor?`, `expected_revision?` | Reads one record, or up to 20 with `paths` |
 | `memory_write` | `path`, `summary`, `content`, `agent`, `tags?`, `type?`, `status?`, `date?` | Creates a record of 500 tokens at most |
 | `memory_update` | `path`, `expected_revision`, `agent`, `content?`, `old_text?`, `new_text?`, `summary?`, `tags?`, `type?`, `status?`, `date?` | Changes a record |
 | `memory_append` | `path`, `expected_revision`, `text`, `agent` | Adds text to a record |
@@ -104,7 +104,15 @@ Arguments with `?` are optional.
 
 `memory_update` changes only what the call names. `content` replaces the text. `old_text` with `new_text` replaces one passage, which must occur exactly once. An empty `new_text` deletes it. `status` alone closes a task.
 
-A search ignores case and accents. Singular, plural and the start of a word match. A rare word has more weight than a frequent word. An answer contains `next_cursor` and `truncated: true` only when more hits or more text exist.
+A search ignores case and accents. Singular, plural and the start of a word match. A rare word has more weight than a frequent word. Words in quotes, such as `"connection refused"`, must occur in a row: records without them are no hits.
+
+When no record has a word of 5 letters or more, the search uses the nearest word that exists, and `corrected` names it. The first letter must be right, and words with digits are never corrected.
+
+Records below `knowledge/synonym` hold other names, one group per line: `k8s = kubernetes = kube`. A name can have several words. A search for one name finds the others too. These records are not hits themselves, unless `namespace_filter` names that folder.
+
+An answer contains `next_cursor` and `truncated: true` only when more hits or more text exist.
+
+With `paths`, `memory_read` returns `records` in the order of the call, and `failed` for each name that it cannot read. `max_tokens` is then the limit for all texts together. `cursor`, `max_bytes` and `expected_revision` work only with `path`.
 
 In a context pack, the first two records are complete when the budget permits it. The other records show only their matching lines. A chunk with missing lines contains `partial: true`. To get the full text, call `memory_read` with its path.
 
@@ -234,6 +242,7 @@ The second line contains the message.
 | `RECORD_TOO_LARGE` | The text has more than 500 tokens | Write a shorter text |
 | `TEXT_NOT_FOUND`, `TEXT_NOT_UNIQUE` | `old_text` does not occur exactly once | Read the record, then send a longer passage |
 | `INVALID_EDIT` | The call changes nothing, or has two kinds of text change | Give `content`, or `old_text` with `new_text` |
+| `INVALID_READ` | The call has both `path` and `paths`, or neither, more than 20 names, or an argument that needs `path` | Correct the arguments |
 | `INVALID_GRAPH` | The call has `query` and `path` | Send only one of them |
 | `SEARCH_INDEX_BUSY` | A write is still active after 5 seconds | Send the call again |
 | `AGENT_NAME_TAKEN` | A different process uses the name | Use the name in the error |

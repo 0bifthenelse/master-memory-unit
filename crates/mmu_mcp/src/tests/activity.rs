@@ -20,12 +20,19 @@ fn a_successful_call_publishes_the_paths_it_touched() {
     let filter = json!({"namespace_filter": "a/b"});
     let two_paths = json!([{"path": "a/ONE"}, {"path": "b/TWO"}]);
     let hits = json!({"hits": two_paths});
+    let records = json!({"records": two_paths});
     let chunks = json!({"chunks": two_paths});
     let no_hits = json!({"hits": []});
     let from_to = json!({"from_path": "a/ONE", "to_path": "b/TWO"});
     let trashed = json!({"trashed_path": "trash/a/ONE"});
     let cases: &[(&str, &Value, &Value, Events)] = &[
         ("memory_read", &none, &path, &[(Read, "a/ONE")]),
+        (
+            "memory_read",
+            &none,
+            &records,
+            &[(Read, "a/ONE"), (Read, "b/TWO")],
+        ),
         ("memory_search", &none, &hits, &[(Search, "a/ONE")]),
         ("memory_search", &none, &no_hits, &[(Search, "")]),
         (
@@ -70,11 +77,13 @@ fn a_successful_call_publishes_the_paths_it_touched() {
 
 #[test]
 fn a_call_with_a_known_path_announces_it_at_the_start() {
+    let paths = json!({"paths": ["a/ONE", "b/TWO"]});
     let path = json!({"path": "a/ONE"});
     let from_to = json!({"from_path": "a/ONE", "to_path": "b/TWO"});
     let trashed = json!({"trashed_path": "trash/a/ONE"});
     let cases: &[(&str, &Value, Events)] = &[
         ("memory_read", &path, &[(Read, "a/ONE")]),
+        ("memory_read", &paths, &[(Read, "a/ONE"), (Read, "b/TWO")]),
         ("memory_write", &path, &[(Write, "a/ONE")]),
         ("memory_append", &path, &[(Write, "a/ONE")]),
         ("memory_restore", &path, &[(Write, "a/ONE")]),

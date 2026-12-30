@@ -171,9 +171,8 @@ fn other_forms_of_a_word_match() {
 #[test]
 fn matching_lines_stay_in_the_limit() {
     let term = |text: &str, weight| QueryTerm {
-        text: text.to_string(),
+        words: vec![text.to_string()],
         weight,
-        is_prefix: false,
     };
     let terms = [term("alpha", 1.0), term("beta", 2.0)];
     let content = "alpha first\nbeta second\nother words\nalpha beta third";
@@ -292,5 +291,51 @@ fn a_foreign_change_is_caught_up_and_a_gap_forces_a_rebuild() {
     let (index, source, _) = warm.fresh(&store, &policy).unwrap();
     assert_eq!((source, index.len()), ("rebuilt", 3));
     assert!(base() != base_before);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn typing_errors_other_names_and_phrases() {
+    let (store, dir) = temp_store();
+    let records = [
+        ("a/ONE", "deploy on kubernetes"),
+        ("a/TWO", "refused a connection"),
+        ("a/THREE", "connection refused\nby redis"),
+        ("a/FOUR", "port 18080"),
+        ("a/FIVE", "continuous\nintegration"),
+        (
+            "knowledge/synonym/GENERAL",
+            "k8s = kubernetes\nci = continuous integration",
+        ),
+    ];
+    for (path, content) in records {
+        seed(&store, path, &[], content);
+    }
+    let index = index_of(&store);
+    let cases: [(&str, &[&str], &[&str]); 12] = [
+        ("kuberntes", &["a/ONE"], &["kubernte -> kubernete"]),
+        ("k8s", &["a/ONE"], &[]),
+        ("ci", &["a/FIVE"], &[]),
+        ("\"connection refused\"", &["a/THREE"], &[]),
+        ("connection refused", &["a/THREE", "a/TWO"], &[]),
+        ("\"connection refused\" kubernetes", &["a/THREE"], &[]),
+        ("\"connecton refused\"", &[], &[]),
+        ("18081", &[], &[]),
+        ("\"connection", &["a/THREE", "a/TWO"], &[]),
+        // Two swapped letters are one error. Two errors need a word of 9 letters.
+        ("kubenretes", &["a/ONE"], &["kubenrete -> kubernete"]),
+        ("rdeiss", &[], &[]),
+        // A wrong first letter is not corrected.
+        ("cubernetes", &[], &[]),
+    ];
+    for (query, expected, corrected) in cases {
+        let results = index.search_ranked(query, None, None, 10, 0);
+        let mut paths: Vec<&str> = results.hits.iter().map(|h| h.meta.path.as_str()).collect();
+        paths.sort_unstable();
+        assert_eq!(paths, expected, "{query}");
+        assert_eq!(results.corrected, corrected, "{query}");
+    }
+    let own = index.search_ranked("k8s", None, Some(SYNONYM_FOLDER), 10, 0);
+    assert_eq!(own.hits.len(), 1);
     std::fs::remove_dir_all(&dir).ok();
 }

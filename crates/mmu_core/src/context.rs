@@ -30,6 +30,8 @@ impl ContextChunk<'_> {
 pub struct ContextPack<'a> {
     pub chunks: Vec<ContextChunk<'a>>,
     pub estimated_tokens: u64,
+    /// As in `SearchResults`.
+    pub corrected: Vec<String>,
 }
 
 /// The best records for `query`, never more than `max_tokens`. Records with equal text come once.
@@ -71,6 +73,7 @@ pub fn build_context_pack<'a>(
             token_estimate,
         });
     }
+    pack.corrected = results.corrected;
     pack
 }
 

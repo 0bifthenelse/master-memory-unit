@@ -245,6 +245,40 @@ def check_words(setup):
         check("size of the others", all(len(chunk["excerpt"].encode()) <= 300 for chunk in chunks[2:]))
 
 
+def check_recall(setup):
+    with setup.server("master-memory-unit") as server:
+        write_note(server, "project/recall/CLUSTER", "deploy on wombatnetes\nthe rollout failed")
+        write_note(server, "project/recall/OTHER", "failed the audit, rollout later")
+        write_note(server, "knowledge/synonym/GENERAL", "w8s = wombatnetes")
+        cluster = "project/recall/CLUSTER"
+        for query, corrected in (("wombatntes", ["wombatnte -> wombatnete"]), ("w8s", None), ('"rollout failed"', None)):
+            answer = server.call("memory_search", query=query)
+            check(f"search for {query}", (paths(answer["hits"]), answer.get("corrected")), ([cluster], corrected))
+            pack = server.call("memory_context_pack", query=query)
+            check(f"pack for {query}", (paths(pack["chunks"]), pack.get("corrected")), ([cluster], corrected))
+        snippet = server.call("memory_search", query="w8s")["hits"][0]["snippet"]
+        check("matching line of another name", snippet, "deploy on wombatnetes")
+    with setup.server("master-memory-unit", MMU_ANSWER="text") as server:
+        text = server.answer("memory_search", query="wombatntes").splitlines()[0]
+        check("correction as text", text, "corrected=wombatnte -> wombatnete")
+
+
+def check_batch_read(setup):
+    names = [f"project/batch/NOTE_{letters(number, 2).upper()}" for number in range(20)]
+    with setup.server("master-memory-unit") as server:
+        for name in names[1:]:
+            write_note(server, name, f"text of {name}")
+        answer = server.call("memory_read", paths=names)
+        check("records in their order", paths(answer["records"]), names[1:])
+        check("texts", [row["content"] for row in answer["records"]], [f"text of {name}" for name in names[1:]])
+        check("missing record", paths(answer["failed"]), names[:1])
+        check("too many", server.refusal("memory_read", paths=[*names, "a/B"]).startswith("INVALID_READ"))
+    with setup.server("master-memory-unit", MMU_ANSWER="text") as server:
+        text = server.answer("memory_read", paths=names[:2])
+        expected = f"## {names[1]} r1\ns\ntext of {names[1]}\npath\terror\n{names[0]}\trecord not found: {names[0]}"
+        check("several records as text", text, expected)
+
+
 def write_note(server, path, content):
     return server.call("memory_write", path=path, summary="s", content=content, agent=AGENT)
 
@@ -752,8 +786,8 @@ def main():
         shutil.copytree(setup.memory, copy)
         print_numbers(setup, baseline, setup.memory, copy, options.records)
         print()
-        for step in (check_search, check_change_log, check_overlap, check_words, check_reads, check_killed_writer,
-                     check_creation_race, check_text):
+        for step in (check_search, check_change_log, check_overlap, check_words, check_recall, check_reads,
+                     check_batch_read, check_killed_writer, check_creation_race, check_text):
             step(setup)
             print("ok", step.__name__)
         if baseline:

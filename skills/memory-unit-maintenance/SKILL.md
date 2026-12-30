@@ -16,6 +16,7 @@ For everyone who works on this repository or a fork of it. Host names, private p
 | `crates/mmu_imc_mcp` | `master-memory-unit-imc`: dashboard, notes and messages for agents, same Redis |
 | `crates/mmu_bin` | `memory-unit`: terminal view, graph and commands |
 | `mmu_core/src/persistent/` | `editing.rs` changes one record, `change_log.rs` tells other processes, `owner.rs` finds killed writers |
+| `mmu_core/src/search/` | `cache.rs` keeps the index fresh, `query.rs` finds words and phrases, `synonyms.rs` other names, `typos.rs` typing errors |
 | `mmu_core/src/graph/` | `ties.rs` finds names, `picture.rs` draws, `list.rs` writes for agents |
 | `crates/<server>/src/text_layouts.rs` | Fields of the short text answers |
 | `docs/mcp-guide.md` | How a client connects, and each tool |
@@ -134,6 +135,7 @@ From `check_servers.py` with 550 records, median of 3 runs, static build, 2 core
 
 | Date | Version | Peak memory | First search | Warm search | Context pack |
 |---|---|---:|---:|---:|---:|
+| 2026-12-30 | 0.4.0 | 5.7 MB | 52 ms | 0.6 ms | 5436 bytes |
 | 2026-12-30 | 0.3.0 | 5.8 MB | 51 ms | 0.5 ms | 5436 bytes |
 | 2026-12-30 | 0.2.0 | 5.6 MB | 53 ms | 0.4 ms | 5436 bytes |
 | 2026-12-30 | 0.1.1 | 5.7 MB | 66 ms | 0.5 ms | 9653 bytes |
@@ -141,13 +143,23 @@ From `check_servers.py` with 550 records, median of 3 runs, static build, 2 core
 
 | Version | Written per update | Update | Search after a foreign write | List of 55 records |
 |---|---:|---:|---:|---:|
+| 0.4.0 | 4 KB | 2 ms | 1.6 ms | 0.9 ms |
 | 0.3.0 | 12 KB | 4 ms | 1.1 ms | 1.2 ms |
 | 0.2.0 | 738 KB | 8 ms | 48 ms | 4.1 ms |
+
+On sshfs with 200 records (`--records 200 --memory-in`), one run each:
+
+| Version | Search without a saved index | Update | Search after a foreign write | List of 20 records |
+|---|---:|---:|---:|---:|
+| 0.4.0 | 2.6 s | 1.6 s | 160 ms | 56 ms |
+| 0.3.0 | 12.8 s | 3.0 s | 240 ms | 110 ms |
+
+On a local disk, reading all records in parallel is slower than one after the other: 120 ms against 92 ms for 550 records.
 
 The terminal view at rest: 5 ms of processor time in 20 s, and no output.
 Times move by half when the machine is busy: compare both versions in turns, never one after the other.
 
-Tool descriptions of 0.3.0: 8064, 3030 and 3321 bytes (lasting, short, IMC). 0.2.0: 7257, 3034 and 1827.
+Tool descriptions of 0.4.0: 8207, 3030 and 3321 bytes (lasting, short, IMC). 0.3.0: 8064, 3030 and 3321. 0.2.0: 7257, 3034 and 1827.
 
 ## Backlog
 - Journal: no size limit, and `memory_history` reads the whole file.

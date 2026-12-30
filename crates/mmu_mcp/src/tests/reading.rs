@@ -331,3 +331,58 @@ fn history_reflects_a_real_update_via_the_journal() {
     assert_eq!(entries[0]["result"], "OK");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn several_records_in_one_read() {
+    let (mut handler, dir) = temp_handler();
+    for path in ["a/ONE", "a/TWO"] {
+        call_payload(
+            &mut handler,
+            "memory_write",
+            json!({"path": path, "summary": "S", "content": "abcdefgh", "agent": "agent:test"}),
+        );
+    }
+    let paths = json!(["a/one", "a/GONE", "a/TWO", "a/ONE"]);
+    let answer = call_payload(&mut handler, "memory_read", json!({"paths": paths}));
+    let records = answer["records"].as_array().unwrap();
+    let found: Vec<(&Value, &Value)> = records
+        .iter()
+        .map(|r| (&r["path"], &r["content"]))
+        .collect();
+    let text = json!("abcdefgh");
+    assert_eq!(found, [(&json!("a/ONE"), &text), (&json!("a/TWO"), &text)]);
+    let failed = json!([{"path": "a/GONE", "error": "record not found: a/GONE"}]);
+    assert_eq!(answer["failed"], failed);
+
+    let arguments = json!({"paths": ["a/ONE", "a/TWO"], "max_tokens": 1});
+    let cut = call_payload(&mut handler, "memory_read", arguments);
+    let rows = cut["records"].as_array().unwrap();
+    let cuts: Vec<Value> = rows
+        .iter()
+        .map(|r| json!([r["content"], r["next_cursor"], r["truncated"]]))
+        .collect();
+    assert_eq!(cuts, [json!(["abcd", 4, true]), json!(["", 0, true])]);
+    assert!(cut.get("failed").is_none());
+
+    for (arguments, expected) in [
+        (json!({}), "give path, or paths"),
+        (json!({"paths": []}), "give path, or paths"),
+        (json!({"paths": ["a/ONE", 1]}), "give path, or paths"),
+        (json!({"paths": vec!["a/ONE"; 21]}), "give path, or paths"),
+        (
+            json!({"path": "a/ONE", "paths": ["a/TWO"]}),
+            "give path, or paths",
+        ),
+        (json!({"paths": ["a/ONE"], "cursor": 4}), "need path"),
+    ] {
+        let call = json!({"name": "memory_read", "arguments": arguments});
+        let result = handler.handle_request("tools/call", &call).unwrap();
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert_eq!(result["isError"], true, "{call}");
+        assert!(
+            text.starts_with("INVALID_READ: ") && text.contains(expected),
+            "{text}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

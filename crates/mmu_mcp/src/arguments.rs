@@ -73,5 +73,13 @@ pub(crate) fn canonicalize_path_args(name: &str, args: &Value) -> Result<Value, 
             }
         }
     }
+    if name == "memory_read" {
+        let paths = canonical.get_mut("paths").and_then(Value::as_array_mut);
+        for path in paths.into_iter().flatten() {
+            if let Some(raw) = path.as_str() {
+                *path = json!(resolve_input_path(raw, true)?);
+            }
+        }
+    }
     Ok(canonical)
 }

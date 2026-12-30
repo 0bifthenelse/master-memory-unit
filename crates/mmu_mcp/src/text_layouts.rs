@@ -41,7 +41,7 @@ const LIST_ROWS: &[Section] = &[Section::Table {
 pub(crate) const LAYOUTS: &[Layout] = &[
     Layout {
         tool: "memory_search",
-        head: &[],
+        head: &["corrected"],
         sections: &[Section::Blocks {
             key: "hits",
             title: &["path", "revision", "status", "date"],
@@ -51,7 +51,7 @@ pub(crate) const LAYOUTS: &[Layout] = &[
     },
     Layout {
         tool: "memory_context_pack",
-        head: &["estimated_tokens"],
+        head: &["estimated_tokens", "corrected"],
         sections: &[Section::Blocks {
             key: "chunks",
             title: &["path", "revision", "status", "date", "partial"],
@@ -74,7 +74,24 @@ pub(crate) const LAYOUTS: &[Layout] = &[
             "last_read",
             "last_read_by",
         ],
-        sections: &[],
+        sections: &[
+            Section::Blocks {
+                key: "records",
+                title: &[
+                    "path",
+                    "revision",
+                    "status",
+                    "date",
+                    "truncated",
+                    "next_cursor",
+                ],
+                body: &["summary", "content"],
+            },
+            Section::Table {
+                key: "failed",
+                columns: &["path", "error"],
+            },
+        ],
         body: &["summary", "content"],
     },
     head_only("memory_write", WRITTEN),

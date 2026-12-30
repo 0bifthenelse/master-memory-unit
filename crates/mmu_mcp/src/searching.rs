@@ -61,6 +61,9 @@ impl crate::McpHandler {
             "index_source": index_source,
         });
         answer["hits"] = Value::Array(hits);
+        if !results.corrected.is_empty() {
+            answer["corrected"] = json!(results.corrected);
+        }
         if let Some(next_cursor) = results.next_cursor {
             answer["next_cursor"] = json!(next_cursor);
             answer["truncated"] = json!(true);
@@ -110,6 +113,9 @@ impl crate::McpHandler {
             .collect();
         let mut answer = json!({"estimated_tokens": pack.estimated_tokens});
         answer["chunks"] = Value::Array(chunks);
+        if !pack.corrected.is_empty() {
+            answer["corrected"] = json!(pack.corrected);
+        }
         Ok(answer)
     }
 }

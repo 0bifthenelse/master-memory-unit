@@ -22,10 +22,16 @@ pub fn for_each_term(text: &str, mut visit: impl FnMut(&str, usize)) {
     }
 }
 
+/// The words of `text` in their order.
+pub(super) fn words_of(text: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    for_each_term(text, |word, _| words.push(word.to_string()));
+    words
+}
+
 /// The distinct words of `text`, sorted.
 pub fn unique_terms(text: &str) -> Vec<String> {
-    let mut terms = Vec::new();
-    for_each_term(text, |term, _| terms.push(term.to_string()));
+    let mut terms = words_of(text);
     terms.sort_unstable();
     terms.dedup();
     terms
