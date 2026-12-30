@@ -7,6 +7,7 @@ pub mod path_policy;
 pub mod paths;
 pub mod persistent;
 pub mod record;
+pub mod rpc;
 pub mod search;
 pub mod short_memory;
 pub mod validation;

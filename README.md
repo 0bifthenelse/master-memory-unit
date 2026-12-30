@@ -1,5 +1,5 @@
-# Master Memory Unit
+# ![Master Memory Unit](docs/banner.svg)
 
-**AI agents forget your project when a session ends. Master Memory Unit gives them a memory that lasts.**
+**Master Memory Unit gives AI agents persistent memory across sessions, stored on your own machine.**
 
 To build the programs, run `cargo build --release`. The [tool guide](docs/mcp-guide.md) explains how to connect a client.

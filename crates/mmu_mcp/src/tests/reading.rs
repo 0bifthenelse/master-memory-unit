@@ -1,0 +1,237 @@
+//! Read, initialize, stats and history tests.
+use super::temp_handler;
+use crate::last_read::LastReadTracker;
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[test]
+fn write_then_read_round_trips_through_tool_calls() {
+    let (mut handler, dir) = temp_handler();
+
+    let write_call = json!({
+        "name": "memory_write",
+        "arguments": {
+            "path": "blockchain/security/audit/REENTRANCY",
+            "summary": "REENTRANCY AUDIT NOTES",
+            "tags": ["security"],
+            "content": "ATTACKER RE-ENTERS WITHDRAW BEFORE BALANCE UPDATE",
+            "agent": "agent:test"
+        }
+    });
+    let write_result = handler.handle_request("tools/call", &write_call).unwrap();
+    assert_eq!(write_result["isError"], false);
+
+    let read_call = json!({
+        "name": "memory_read",
+        "arguments": {"path": "blockchain/security/audit/REENTRANCY"}
+    });
+    let read_result = handler.handle_request("tools/call", &read_call).unwrap();
+    assert_eq!(read_result["isError"], false);
+    let text = read_result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["revision"], 1);
+    assert!(parsed["content"]
+        .as_str()
+        .unwrap()
+        .contains("ATTACKER RE-ENTERS"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
+fn memory_read_uppercases_tags_without_mutating_storage() {
+    let (mut handler, dir) = temp_handler();
+    let path = "a/RECORD";
+    let write_call = json!({
+        "name": "memory_write",
+        "arguments": {
+            "path": path,
+            "summary": "S",
+            "tags": ["todo_item"],
+            "content": "C",
+            "agent": "agent:test"
+        }
+    });
+    let write_result = handler.handle_request("tools/call", &write_call).unwrap();
+    assert_eq!(write_result["isError"], false);
+
+    let read_call = json!({
+        "name": "memory_read",
+        "arguments": {
+            "path": path,
+            "metadata_only": true
+        }
+    });
+    let read_result = handler.handle_request("tools/call", &read_call).unwrap();
+    assert_eq!(read_result["isError"], false);
+    let text = read_result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["tags"], json!(["TODO_ITEM"]));
+
+    let stored = handler.store.read_record(Path::new(path)).unwrap();
+    assert_eq!(stored.tags, vec!["todo_item".to_string()]);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
+fn every_read_mode_persists_last_read_without_revision_bump() {
+    let (mut handler, dir) = temp_handler();
+    let path = "a/RECORD";
+    let write_call = json!({
+        "name": "memory_write",
+        "arguments": {
+            "path": path,
+            "summary": "S",
+            "content": "C",
+            "agent": "agent:test"
+        }
+    });
+    handler.handle_request("tools/call", &write_call).unwrap();
+
+    for mode in [
+        json!({"metadata_only": true}),
+        json!({"summary_only": true}),
+        json!({}),
+    ] {
+        let mut arguments = mode.as_object().cloned().unwrap();
+        arguments.insert("path".to_string(), json!(path));
+        let read_call = json!({
+            "name": "memory_read",
+            "arguments": arguments,
+        });
+        let result = handler.handle_request("tools/call", &read_call).unwrap();
+        assert_eq!(result["isError"], false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert!(parsed["last_read"].as_str().is_some());
+        assert_eq!(parsed["last_read_by"], "agent:mcp");
+        assert_eq!(parsed["revision"], 1);
+
+        let stored = handler.store.read_record(Path::new(path)).unwrap();
+        assert!(stored.last_read.is_some());
+        assert_eq!(stored.last_read_by, "agent:mcp");
+        assert_eq!(stored.revision, 1);
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
+fn successful_read_updates_exposed_last_read_and_other_operations_do_not() {
+    let (mut handler, dir) = temp_handler();
+    let write = |id, path: &str| {
+        json!({
+            "name": "memory_write",
+            "arguments": {
+                "path": path,
+                "summary": format!("RECORD {id}"),
+                "content": format!("CONTENT {id}"),
+                "agent": "agent:test"
+            }
+        })
+    };
+    handler
+        .handle_request("tools/call", &write(1, "a/FIRST"))
+        .unwrap();
+    handler
+        .handle_request("tools/call", &write(2, "b/SECOND"))
+        .unwrap();
+    handler
+        .handle_request(
+            "tools/call",
+            &json!({"name": "memory_read", "arguments": {"path": "a/FIRST"}}),
+        )
+        .unwrap();
+
+    let first = handler.tool_memory_initialize().unwrap()["last_read"].clone();
+    assert_eq!(first["path"], "a/FIRST");
+    assert!(first["timestamp"].as_str().is_some());
+    assert_eq!(first["source"], "agent:mcp");
+
+    let failed = handler
+        .handle_request(
+            "tools/call",
+            &json!({"name": "memory_read", "arguments": {"path": "missing/RECORD"}}),
+        )
+        .unwrap();
+    assert_eq!(failed["isError"], true);
+    handler
+        .handle_request("tools/call", &write(3, "c/THIRD"))
+        .unwrap();
+    handler
+        .handle_request(
+            "tools/call",
+            &json!({"name": "memory_search", "arguments": {"query": "CONTENT"}}),
+        )
+        .unwrap();
+    assert_eq!(
+        handler.tool_memory_initialize().unwrap()["last_read"],
+        first
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
+fn newer_read_sequence_cannot_be_regressed_by_older_completion() {
+    let mut tracker = LastReadTracker::default();
+    let older = tracker.begin_request();
+    let newer = tracker.begin_request();
+    tracker.complete(newer, "new/RECORD", "2026-07-28T18:00:01Z");
+    tracker.complete(older, "old/RECORD", "2026-07-28T18:00:00Z");
+    assert_eq!(tracker.as_json()["path"], "new/RECORD");
+    assert_eq!(tracker.as_json()["request_sequence"], newer);
+}
+#[test]
+fn stats_reflects_a_fresh_write() {
+    let (mut handler, dir) = temp_handler();
+    let write_call = json!({
+        "name": "memory_write",
+        "arguments": {"path": "a/RECORD", "summary": "S", "content": "TWELVE CHARS", "agent": "agent:test"}
+    });
+    handler.handle_request("tools/call", &write_call).unwrap();
+
+    let stats_call = json!({"name": "memory_stats", "arguments": {}});
+    let result = handler.handle_request("tools/call", &stats_call).unwrap();
+    assert_eq!(result["isError"], false);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["recursive_memory_count"], 1);
+    assert_eq!(parsed["recursive_bytes"], "TWELVE CHARS".len());
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
+fn history_returns_empty_entries_not_fabricated_data() {
+    let (mut handler, dir) = temp_handler();
+    let history_call = json!({"name": "memory_history", "arguments": {"path": "a/RECORD"}});
+    let result = handler.handle_request("tools/call", &history_call).unwrap();
+    assert_eq!(result["isError"], false);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(parsed["entries"].as_array().unwrap().len(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
+fn history_reflects_a_real_update_via_the_journal() {
+    let (mut handler, dir) = temp_handler();
+    let write_call = json!({
+        "name": "memory_write",
+        "arguments": {"path": "a/RECORD", "summary": "S", "content": "V1", "agent": "agent:test"}
+    });
+    handler.handle_request("tools/call", &write_call).unwrap();
+
+    let update_call = json!({
+        "name": "memory_update",
+        "arguments": {"path": "a/RECORD", "expected_revision": 1, "content": "V2", "agent": "agent:test"}
+    });
+    handler.handle_request("tools/call", &update_call).unwrap();
+
+    let history_call = json!({"name": "memory_history", "arguments": {"path": "a/RECORD"}});
+    let result = handler.handle_request("tools/call", &history_call).unwrap();
+    assert_eq!(result["isError"], false);
+    let text = result["content"][0]["text"].as_str().unwrap();
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    let entries = parsed["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["operation"], "WRITE");
+    assert_eq!(entries[0]["new_revision"], 2);
+    assert_eq!(entries[0]["result"], "OK");
+    std::fs::remove_dir_all(&dir).ok();
+}
