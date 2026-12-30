@@ -1,0 +1,12 @@
+[Unit]
+Description=Master memory unit short-term memory (dedicated Redis)
+
+[Service]
+ExecStart=@REDIS_SERVER@ %E/master-memory-unit/redis.conf --unixsocket %t/master-memory/redis.sock --pidfile %t/master-memory/redis.pid --dir %S/master-memory-redis
+RuntimeDirectory=master-memory
+RuntimeDirectoryMode=0700
+StateDirectory=master-memory-redis
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
