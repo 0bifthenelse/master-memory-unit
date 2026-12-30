@@ -274,7 +274,7 @@ fn a_foreign_change_is_caught_up_and_a_gap_forces_a_rebuild() {
 
     seed(&store, "a/TWO", &[], "second");
     store
-        .move_record(Path::new("a/ONE"), Path::new("b/ONE"))
+        .move_record(Path::new("a/ONE"), Path::new("b/ONE"), None)
         .unwrap();
     for (cache, expected) in [
         (&mut warm, "memory"),

@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DIRTY_DIR: &str = "internal/search/dirty";
+/// A longer write may have lost its lock to another writer. Half of the lock age, as a margin.
+const MAX_LOCKED_WRITE: Duration = Duration::from_secs(LOCK_MAX_AGE_SECONDS / 2);
 
 /// True when the search index holds the same for both records.
 pub(super) fn is_same_for_search(a: &MemoryRecord, b: &MemoryRecord) -> bool {
@@ -39,6 +41,7 @@ pub(super) struct SearchMutationToken<'a> {
     path: PathBuf,
     /// Generation while the token already existed.
     before: u64,
+    created: SystemTime,
     is_committed: bool,
 }
 
@@ -73,6 +76,7 @@ impl<'a> SearchMutationToken<'a> {
             store,
             path,
             before: 0,
+            created: SystemTime::now(),
             is_committed: false,
         };
         if let Some(line) = owner_line() {
@@ -83,13 +87,23 @@ impl<'a> SearchMutationToken<'a> {
         Ok(token)
     }
 
-    /// Moves the generation, logs `changes` and removes the token. The log gets an entry only when no
-    /// other writer moved the generation meanwhile: their order would be unknown.
-    pub(super) fn commit(mut self, changes: &[Change]) -> Result<(), StoreError> {
+    /// Moves the generation, logs `changes` and removes the token. `held` proves that the caller locked
+    /// every visible path in `changes`: then the order of commits is the order of writes. Without that
+    /// proof, the log gets an entry only when no other writer moved the generation meanwhile.
+    pub(super) fn commit(
+        mut self,
+        changes: &[Change],
+        held: Option<&RecordLock>,
+    ) -> Result<(), StoreError> {
         let guard = self.store.lock_generation()?;
         let current = self.store.search_generation()?;
         let next = self.store.write_next_generation(current)?;
-        if current == self.before {
+        let is_lock_sound = held.is_some()
+            && self
+                .created
+                .elapsed()
+                .is_ok_and(|age| age < MAX_LOCKED_WRITE);
+        if current == self.before || is_lock_sound {
             if let Err(error) = change_log::append(&self.store.search_dir(), next, changes) {
                 eprintln!("[mmu] search change log not written: {error}");
             }
@@ -216,6 +230,7 @@ impl MemoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persistent::change_log::ChangeLog;
     use crate::persistent::tests::{replace_with, temp_store};
 
     #[test]
@@ -271,6 +286,29 @@ mod tests {
         assert_eq!(store.search_dirty_token_count().unwrap(), 0);
         fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn overlapping_writers_are_logged_only_with_their_locks() {
+        for is_second_locked in [true, false] {
+            let (store, dir) = temp_store();
+            let first_lock = RecordLock::acquire(&store, "a/ONE").unwrap();
+            let second_lock = RecordLock::acquire(&store, "b/TWO").unwrap();
+            let first = SearchMutationToken::create(&store, "a/ONE").unwrap();
+            let second = SearchMutationToken::create(&store, "b/TWO").unwrap();
+            let held = is_second_locked.then_some(&second_lock);
+            first
+                .commit(&[Change::Cut(Path::new("a/ONE"))], Some(&first_lock))
+                .unwrap();
+            second
+                .commit(&[Change::Cut(Path::new("b/TWO"))], held)
+                .unwrap();
+            let changes = ChangeLog::read_from(&store.search_dir(), 0).changes(0, 2);
+            let expected = is_second_locked.then_some(2);
+            assert_eq!(changes.map(|changes| changes.len()), expected);
+            fs::remove_dir_all(&dir).ok();
+        }
+    }
+
     #[test]
     fn move_trash_restore_and_purge_each_advance_search_generation() {
         let (store, dir) = temp_store();
@@ -284,7 +322,7 @@ mod tests {
         );
         store.write_record_atomic(rel, &record).unwrap();
         assert_eq!(store.search_generation().unwrap(), 1);
-        store.move_record(rel, Path::new("b/RECORD")).unwrap();
+        store.move_record(rel, Path::new("b/RECORD"), None).unwrap();
         assert_eq!(store.search_generation().unwrap(), 2);
         store.trash_record(Path::new("b/RECORD")).unwrap();
         assert_eq!(store.search_generation().unwrap(), 3);

@@ -327,7 +327,7 @@ fn move_record_rejects_existing_destination() {
         );
         store.write_record_atomic(Path::new(rel), &record).unwrap();
     }
-    let result = store.move_record(Path::new("a/ONE"), Path::new("a/TWO"));
+    let result = store.move_record(Path::new("a/ONE"), Path::new("a/TWO"), None);
     assert!(matches!(result, Err(StoreError::AlreadyExists(_))));
     fs::remove_dir_all(&dir).ok();
 }

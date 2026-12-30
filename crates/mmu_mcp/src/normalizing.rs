@@ -1,6 +1,6 @@
 //! Transactional em-dash normalization tool and its helpers.
 use crate::arguments::arg_str;
-use mmu_core::{normalize_human_readable, MemoryRecord};
+use mmu_core::{map_parallel, normalize_human_readable, MemoryRecord};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::btree_map::Entry;
@@ -316,9 +316,9 @@ fn collect_normalization_entries(
     }
     paths.sort_by(|a, b| a.0.cmp(&b.0));
     let mut entries = Vec::new();
-    for (path, full) in paths {
-        let original_serialized =
-            fs::read_to_string(&full).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let texts = map_parallel(&paths, |(_, full)| fs::read_to_string(full));
+    for ((path, _), text) in paths.into_iter().zip(texts) {
+        let original_serialized = text.map_err(|e| format!("cannot read {path}: {e}"))?;
         let record = match MemoryRecord::parse(&original_serialized) {
             Ok(record) => record,
             Err(_) => continue,

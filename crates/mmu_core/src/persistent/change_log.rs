@@ -4,7 +4,7 @@ use super::files::FILE_MODE;
 use crate::record::{content_hash, MemoryRecord};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -59,34 +59,55 @@ pub(crate) fn clear(dir: &Path) -> io::Result<()> {
     atomic_write_derived(dir, FILE_NAME, b"")
 }
 
+fn read_file_from(path: &Path, offset: u64) -> io::Result<Vec<u8>> {
+    let mut file = fs::File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let mut raw = Vec::new();
+    file.read_to_end(&mut raw)?;
+    Ok(raw)
+}
+
 struct Entry {
     to: u64,
     hash: Range<usize>,
     body: Range<usize>,
 }
 
-/// The log as it was at one moment.
+/// The log from one position on, as it was at one moment.
 pub(crate) struct ChangeLog {
+    /// Position in the file where `raw` starts.
+    offset: u64,
     raw: Vec<u8>,
     entries: Vec<Entry>,
 }
 
 impl ChangeLog {
-    /// A missing file is an empty log. The first damaged entry ends the log.
-    pub(crate) fn read(dir: &Path) -> Self {
-        let raw = fs::read(dir.join(FILE_NAME)).unwrap_or_default();
+    /// A missing file is an empty log. The first damaged entry ends the log. A wrong `offset`, after
+    /// the log was replaced, gives damaged or missing entries, never wrong ones.
+    pub(crate) fn read_from(dir: &Path, offset: u64) -> Self {
+        let raw = read_file_from(&dir.join(FILE_NAME), offset).unwrap_or_default();
         let mut entries = Vec::new();
         let mut start = 0;
         while let Some(entry) = parse_entry(&raw, start) {
             start = entry.body.end + 1;
             entries.push(entry);
         }
-        ChangeLog { raw, entries }
+        ChangeLog {
+            offset,
+            raw,
+            entries,
+        }
     }
 
     /// Size of the file in bytes.
-    pub(crate) fn len(&self) -> usize {
-        self.raw.len()
+    pub(crate) fn len(&self) -> u64 {
+        self.offset + self.raw.len() as u64
+    }
+
+    /// Position after the entries up to generation `up_to`. A later search reads on from there.
+    pub(crate) fn end(&self, up_to: u64) -> u64 {
+        let known = self.entries.iter().take_while(|entry| entry.to <= up_to);
+        self.offset + known.last().map_or(0, |entry| entry.body.end as u64 + 1)
     }
 
     /// All changes that lead from generation `after` to `up_to`. `None` when a step is missing,
@@ -179,24 +200,39 @@ mod tests {
             LoggedChange::Cut("a/OLD".to_string()),
             LoggedChange::Put(Box::new(record.clone())),
         ];
-        let log = ChangeLog::read(&dir);
+        let log = ChangeLog::read_from(&dir, 0);
         assert_eq!(log.changes(3, 5), Some(expected));
         assert_eq!(log.changes(4, 5), Some(vec![]));
+        let rest = ChangeLog::read_from(&dir, log.end(4));
+        assert_eq!(rest.changes(4, 5), Some(vec![]));
+        assert_eq!(rest.changes(3, 5), None, "step 4 is before the position");
+        assert_eq!((rest.len(), rest.end(5)), (log.len(), log.len()));
         assert_eq!(log.changes(2, 5), None, "step 3 is missing");
         assert_eq!(log.changes(3, 6), None, "step 6 is missing");
 
         append(&dir, 5, &[]).unwrap();
-        assert!(ChangeLog::read(&dir).changes(3, 5).is_some(), "equal twins");
+        assert!(
+            ChangeLog::read_from(&dir, 0).changes(3, 5).is_some(),
+            "equal twins"
+        );
         append(&dir, 5, &[Change::Cut(gone)]).unwrap();
-        assert_eq!(ChangeLog::read(&dir).changes(3, 5), None, "unequal twins");
+        assert_eq!(
+            ChangeLog::read_from(&dir, 0).changes(3, 5),
+            None,
+            "unequal twins"
+        );
 
         clear(&dir).unwrap();
         append(&dir, 6, &[Change::Put(&record)]).unwrap();
         let raw = fs::read(dir.join(FILE_NAME)).unwrap();
         fs::write(dir.join(FILE_NAME), &raw[..raw.len() - 10]).unwrap();
         append(&dir, 7, &[Change::Put(&record)]).unwrap();
-        assert_eq!(ChangeLog::read(&dir).changes(5, 6), None, "cut entry");
-        assert_eq!(ChangeLog::read(&dir).changes(5, 7), None);
+        assert_eq!(
+            ChangeLog::read_from(&dir, 0).changes(5, 6),
+            None,
+            "cut entry"
+        );
+        assert_eq!(ChangeLog::read_from(&dir, 0).changes(5, 7), None);
         fs::remove_dir_all(&dir).ok();
     }
 }

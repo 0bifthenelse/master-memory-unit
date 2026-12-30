@@ -360,15 +360,17 @@ impl MemoryStore {
     /// different location than the relative path argument.
     pub fn write_record_atomic(&self, rel: &Path, record: &MemoryRecord) -> Result<(), StoreError> {
         let previous = read_parsed(&self.record_path_for_read(rel)?);
-        self.replace_record(rel, record, previous.as_ref())
+        self.replace_record(rel, record, previous.as_ref(), None)
     }
 
-    /// `previous` is the record that the file holds now, `None` for a new file.
+    /// `previous` is the record that the file holds now, `None` for a new file. `held` is the lock of
+    /// `rel`, when the caller has it.
     fn replace_record(
         &self,
         rel: &Path,
         record: &MemoryRecord,
         previous: Option<&MemoryRecord>,
+        held: Option<&RecordLock>,
     ) -> Result<(), StoreError> {
         let relative = rel.to_string_lossy();
         if record.path != relative {
@@ -395,7 +397,7 @@ impl MemoryStore {
         // Keeps mode and owner of the present file.
         atomic_write_bytes_with_metadata(dir, filename, record.serialize().as_bytes(), None, true)?;
         if let Some(mutation) = mutation {
-            mutation.commit(&[Change::Put(record)])?;
+            mutation.commit(&[Change::Put(record)], held)?;
         }
         Ok(())
     }

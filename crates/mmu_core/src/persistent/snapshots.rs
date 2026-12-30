@@ -83,7 +83,7 @@ impl MemoryStore {
             true,
         )?;
         if let Some(mutation) = mutation {
-            mutation.commit(&[Change::Put(&parsed)])?;
+            mutation.commit(&[Change::Put(&parsed)], None)?;
         }
         Ok(())
     }

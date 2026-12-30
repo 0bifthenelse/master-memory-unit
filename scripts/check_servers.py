@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Checks the real server programs over JSON-RPC, on an empty memory folder and a private Redis.
 
-Usage: check_servers.py --bin DIR [--baseline DIR] [--records 550]
+Usage: check_servers.py --bin DIR [--baseline DIR] [--records 550] [--memory-in DIR]
 --baseline names a folder with older programs: for the numbers, and for checks of old beside new servers.
+--memory-in DIR only prints the numbers, for a memory in DIR, such as a network folder.
 Exits with 1 on the first failed check. Prints memory, times and written bytes first.
 """
 import argparse
@@ -263,6 +264,36 @@ def check_change_log(setup):
             with_damage = writer.call("memory_search", query="pangolin", namespace_filter="project/log")
             check("records after a damaged log", len(with_damage["hits"]), 2)
             check("search after a damaged log", with_damage["index_source"], source)
+
+
+def check_overlap(setup, writer_count=4, record_count=10):
+    """All writers work at the same time. A search follows them without reading all records."""
+    names = [f"project/overlap/{letters(number, 3).upper()}" for number in range(writer_count)]
+    failures = []
+
+    def write_all(server, name):
+        try:
+            ready.wait()
+            for number in range(record_count):
+                write_note(server, f"{name}_{letters(number, 2).upper()}", "tapir")
+        except Exception as error:  # Reported in the main thread.
+            failures.append(error)
+
+    ready = threading.Barrier(writer_count)
+    with setup.server("master-memory-unit") as reader:
+        reader.call("memory_search", query="x")
+        writers = [setup.server("master-memory-unit") for _ in names]
+        threads = [threading.Thread(target=write_all, args=pair) for pair in zip(writers, names)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        for writer in writers:
+            writer.__exit__()
+        check("overlapping writers", failures, [])
+        answer = reader.call("memory_search", query="tapir", max_results=100)
+        check("records of overlapping writers", len(answer["hits"]), writer_count * record_count)
+        check("search after overlapping writers", answer["index_source"], "memory")
 
 
 def check_old_beside_new(setup, baseline):
@@ -633,6 +664,12 @@ def measure(program, env):
     def median(numbers):
         return sorted(numbers)[len(numbers) // 2]
 
+    for name in ("SEARCH_INDEX", "SEARCH_CHANGE"):
+        (pathlib.Path(env["MMU_ROOT"]) / "internal/search" / name).unlink(missing_ok=True)
+    with Server(program, env) as server:
+        server.request("initialize", {})
+        rebuild = timed(server.call, "memory_search", query=SEED_QUERY)
+
     with Server(program, env) as server, Server(program, env) as writer:
         server.request("initialize", {})
         writer.request("initialize", {})
@@ -650,19 +687,20 @@ def measure(program, env):
             written.append(writer.written_bytes() - before)
             foreign.append(timed(server.call, "memory_search", query=SEED_QUERY))
         pack = len(server.answer("memory_context_pack", query=SEED_QUERY))
-        return peak, first, warm, median(foreign), listing, median(updates), median(written) / 1000, pack
+        return peak, rebuild, first, warm, median(foreign), listing, median(updates), median(written) / 1000, pack
 
 
-def print_numbers(setup, baseline, copy, records):
-    names = ["Peak memory, MB", "First search, ms", "Warm search, ms", "Search after a foreign write, ms",
-             "List of 55, ms", "Update, ms", "Written per update, KB", "Context pack, bytes"]
+def print_numbers(setup, baseline, memory, old_memory, records):
+    """`memory` and `old_memory` are two copies of one seeded store."""
+    names = ["Peak memory, MB", "Search without a saved index, ms", "First search, ms", "Warm search, ms", "Search after a foreign write, ms",
+             f"List of {records // 10}, ms", "Update, ms", "Written per update, KB", "Context pack, bytes"]
     print(f"\n| Program, {records} records | {' | '.join(names)} |")
     print("|---|" + "---:|" * len(names))
-    rows = [("this version", setup.programs / "master-memory-unit", setup.env())]
+    rows = [("this version", setup.programs / "master-memory-unit", setup.env(memory))]
     if baseline:
-        rows.append(("baseline", baseline / "master-memory-unit", setup.env(copy)))
+        rows.append(("baseline", baseline / "master-memory-unit", setup.env(old_memory)))
     for label, program, env in rows:
-        numbers = "{:.1f} | {:.1f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.1f} | {}".format(*measure(program, env))
+        numbers = "{:.1f} | {:.1f} | {:.1f} | {:.2f} | {:.2f} | {:.2f} | {:.2f} | {:.1f} | {}".format(*measure(program, env))
         print(f"| {label} | {numbers} |")
     sizes = []
     for name in TOOL_COUNTS:
@@ -671,11 +709,26 @@ def print_numbers(setup, baseline, copy, records):
     print("\nTool descriptions, bytes:", ", ".join(sizes))
 
 
+def print_numbers_in(setup, baseline, folder, records):
+    """The same numbers for copies of the store in `folder`, for example on a network folder."""
+    copies = folder.resolve() / f"mmu-check-{os.getpid()}"
+    try:
+        memory, old_memory = copies / "new", copies / "old"
+        shutil.copytree(setup.memory, memory)
+        if baseline:
+            shutil.copytree(setup.memory, old_memory)
+        print_numbers(setup, baseline, memory, old_memory, records)
+    finally:
+        shutil.rmtree(copies, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bin", type=pathlib.Path, required=True, help="folder with the four programs")
     parser.add_argument("--baseline", type=pathlib.Path, help="folder with older programs")
     parser.add_argument("--records", type=int, default=550)
+    parser.add_argument("--memory-in", type=pathlib.Path, metavar="DIR",
+                        help="only print the numbers, with the memory in this folder")
     options = parser.parse_args()
 
     folder = pathlib.Path(tempfile.mkdtemp(prefix="mmu-check-"))
@@ -687,12 +740,15 @@ def main():
         redis.start()
         setup = Setup(folder, options.bin.resolve(), redis)
         seed(setup, options.records)
+        baseline = options.baseline and options.baseline.resolve()
+        if options.memory_in:
+            print_numbers_in(setup, baseline, options.memory_in, options.records)
+            return
         copy = folder / "baseline"
         shutil.copytree(setup.memory, copy)
-        print_numbers(setup, options.baseline and options.baseline.resolve(), copy, options.records)
+        print_numbers(setup, baseline, setup.memory, copy, options.records)
         print()
-        baseline = options.baseline and options.baseline.resolve()
-        for step in (check_search, check_change_log, check_words, check_reads, check_killed_writer,
+        for step in (check_search, check_change_log, check_overlap, check_words, check_reads, check_killed_writer,
                      check_creation_race, check_text):
             step(setup)
             print("ok", step.__name__)

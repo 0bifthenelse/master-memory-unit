@@ -33,7 +33,7 @@ fn incremental_update_matches_regeneration() {
     write("a/c/THREE", "333");
     write("a/b/ONE", "4444");
     store
-        .move_record(Path::new("a/b/TWO"), Path::new("a/c/TWO"))
+        .move_record(Path::new("a/b/TWO"), Path::new("a/c/TWO"), None)
         .unwrap();
     update_indexes(&store, &[Path::new("a/b/TWO"), Path::new("a/c/TWO")]).unwrap();
     store.trash_record(Path::new("a/c/THREE")).unwrap();

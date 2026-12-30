@@ -1,10 +1,10 @@
 //! Prune, validate, reindex and leak-audit tools and their directory walkers.
 use crate::arguments::arg_str;
 use mmu_core::search::cache::wait_for_clean_search;
-use mmu_core::{regenerate_index, MemoryRecord, MemoryStore};
+use mmu_core::{map_parallel, regenerate_index, MemoryRecord, MemoryStore};
 use serde_json::{json, Value};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl crate::McpHandler {
     pub(crate) fn tool_memory_prune_empty(&mut self, args: &Value) -> Result<Value, String> {
@@ -68,8 +68,7 @@ impl crate::McpHandler {
             return Err(format!("namespace not found: {namespace}"));
         }
 
-        let mut violations = Vec::new();
-        validate_dir_recursive(&dir, namespace.is_empty(), &mut violations);
+        let violations = find_violations(&dir, namespace.is_empty());
         let diagnostics = violations
             .iter()
             .map(|message| json!({"kind": "violation", "message": message}))
@@ -241,11 +240,25 @@ fn prune_index_only_namespaces(
     Ok(())
 }
 
-/// Validates one namespace directory. `is_top_level` restricts skipping
-/// operational top-level namespaces to the store root. A same-named
-/// directory deeper in the tree remains a legitimate memory namespace.
-fn validate_dir_recursive(dir: &Path, is_top_level: bool, violations: &mut Vec<String>) {
-    let entries = match std::fs::read_dir(dir) {
+/// Checks one namespace folder: first the names and kinds of everything in it, then each record.
+fn find_violations(dir: &Path, is_store_root: bool) -> Vec<String> {
+    let mut violations = Vec::new();
+    let mut records = Vec::new();
+    check_folder(dir, is_store_root, &mut violations, &mut records);
+    let found = map_parallel(&records, check_record_file);
+    violations.extend(found.into_iter().flatten());
+    violations
+}
+
+/// Adds wrong names and kinds to `violations` and the record files to `records`. `is_top_level` restricts
+/// skipping operational namespaces to the store root: deeper, such a name is an ordinary namespace.
+fn check_folder(
+    dir: &Path,
+    is_top_level: bool,
+    violations: &mut Vec<String>,
+    records: &mut Vec<PathBuf>,
+) {
+    let entries = match fs::read_dir(dir) {
         Ok(e) => e,
         Err(e) => {
             violations.push(format!("cannot read directory {}: {e}", dir.display()));
@@ -255,30 +268,22 @@ fn validate_dir_recursive(dir: &Path, is_top_level: bool, violations: &mut Vec<S
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().to_string();
+        let path = entry.path();
         let file_type = match entry.file_type() {
             Ok(t) => t,
             Err(e) => {
-                violations.push(format!("cannot stat {}: {e}", entry.path().display()));
+                violations.push(format!("cannot stat {}: {e}", path.display()));
                 continue;
             }
         };
         if file_type.is_symlink() {
-            violations.push(format!(
-                "symlink is not permitted: {}",
-                entry.path().display()
-            ));
-            continue;
-        }
-
-        if file_type.is_dir() {
-            if is_top_level && mmu_core::is_top_level_reserved_dir(&entry.path()) {
+            violations.push(format!("symlink is not permitted: {}", path.display()));
+        } else if file_type.is_dir() {
+            if is_top_level && mmu_core::is_top_level_reserved_dir(&path) {
                 continue;
             }
             if !mmu_core::is_valid_dir_name(&name) {
-                violations.push(format!(
-                    "invalid directory name: {}",
-                    entry.path().display()
-                ));
+                violations.push(format!("invalid directory name: {}", path.display()));
                 continue;
             }
             if !mmu_core::is_singular_name(&name) {
@@ -288,53 +293,48 @@ fn validate_dir_recursive(dir: &Path, is_top_level: bool, violations: &mut Vec<S
                     mmu_core::singularize_name(&name)
                 ));
             }
-            if !entry.path().join("INDEX").is_file() {
-                violations.push(format!("missing INDEX in {}", entry.path().display()));
+            if !path.join("INDEX").is_file() {
+                violations.push(format!("missing INDEX in {}", path.display()));
             }
-            validate_dir_recursive(&entry.path(), false, violations);
-        } else if file_type.is_file() {
-            if name == "INDEX" {
-                continue;
-            }
-            if !mmu_core::is_valid_file_name(&name) {
-                violations.push(format!("invalid file name: {}", entry.path().display()));
-                continue;
-            }
-            match std::fs::read_to_string(entry.path()) {
-                Ok(raw) => match MemoryRecord::parse(&raw) {
-                    Ok(record) => {
-                        if !mmu_core::is_singular_name(&name) {
-                            violations.push(format!(
-                                "non-singular file name '{}' suggests '{}'",
-                                name,
-                                mmu_core::singularize_name(&name)
-                            ));
-                        }
-                        if let Err(error) = mmu_core::validate_record_fields(
-                            &record.path,
-                            &record.summary,
-                            &record.content,
-                        ) {
-                            violations.push(error.to_string());
-                        }
-                        if let Err(mmu_core::StoreError::RecordTooLarge { tokens }) =
-                            mmu_core::persistent::check_record_size(
-                                Path::new(&record.path),
-                                &record.content,
-                            )
-                        {
-                            violations.push(format!("RECORD_TOO_LARGE {} {tokens}", record.path));
-                        }
-                    }
-                    Err(error) => violations.push(format!(
-                        "malformed record {}: {error}",
-                        entry.path().display()
-                    )),
-                },
-                Err(error) => {
-                    violations.push(format!("cannot read {}: {error}", entry.path().display()))
-                }
+            check_folder(&path, false, violations, records);
+        } else if file_type.is_file() && name != "INDEX" {
+            if mmu_core::is_valid_file_name(&name) {
+                records.push(path);
+            } else {
+                violations.push(format!("invalid file name: {}", path.display()));
             }
         }
     }
+}
+
+/// Everything that is wrong with one record file.
+fn check_record_file(file: &PathBuf) -> Vec<String> {
+    let raw = match fs::read_to_string(file) {
+        Ok(raw) => raw,
+        Err(error) => return vec![format!("cannot read {}: {error}", file.display())],
+    };
+    let record = match MemoryRecord::parse(&raw) {
+        Ok(record) => record,
+        Err(error) => return vec![format!("malformed record {}: {error}", file.display())],
+    };
+    let mut violations = Vec::new();
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    if !mmu_core::is_singular_name(&name) {
+        violations.push(format!(
+            "non-singular file name '{}' suggests '{}'",
+            name,
+            mmu_core::singularize_name(&name)
+        ));
+    }
+    if let Err(error) =
+        mmu_core::validate_record_fields(&record.path, &record.summary, &record.content)
+    {
+        violations.push(error.to_string());
+    }
+    if let Err(mmu_core::StoreError::RecordTooLarge { tokens }) =
+        mmu_core::persistent::check_record_size(Path::new(&record.path), &record.content)
+    {
+        violations.push(format!("RECORD_TOO_LARGE {} {tokens}", record.path));
+    }
+    violations
 }

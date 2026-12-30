@@ -5,6 +5,7 @@ pub mod context;
 pub mod graph;
 pub mod index;
 pub mod leak_audit;
+pub mod parallel;
 pub mod path_policy;
 pub mod paths;
 pub mod persistent;
@@ -22,6 +23,7 @@ pub use index::{
     aggregate_index, regenerate_index, update_indexes, EntryKind, IndexEntry, IndexFile,
 };
 pub use leak_audit::{default_risk_dirs, scan_default_risk_dirs, scan_for_leaks, LeakHit};
+pub use parallel::map_parallel;
 pub use path_policy::{
     default_skip_top_level_dirs, is_top_level_reserved_dir, PathClassification, PathPolicy,
     PathPolicyError,

@@ -6,12 +6,12 @@ mod snapshot;
 mod terms;
 #[cfg(test)]
 mod tests;
-mod walk;
+pub(crate) mod walk;
 
 pub use excerpt::matching_lines;
 pub use terms::{for_each_term, unique_terms};
 
-use crate::path_policy::PathPolicy;
+use crate::path_policy::{PathClassification, PathPolicy};
 use crate::persistent::{MemoryStore, StoreError};
 use crate::record::MemoryRecord;
 use std::collections::BTreeMap;
@@ -211,8 +211,14 @@ impl SearchIndex {
         store: &MemoryStore,
         policy: &PathPolicy,
     ) -> Result<Self, StoreError> {
+        let files = walk::find_files(store, "", |folder| {
+            let full = store.canonical_root().join(folder);
+            policy.classify_canonical(&full) == PathClassification::MemoryData
+        })?;
         let mut index = SearchIndex::default();
-        walk::walk_records(store.root(), store.root(), policy, true, &mut index)?;
+        for meta in walk::read_metas(&files, true) {
+            index.insert(meta);
+        }
         index.shrink();
         Ok(index)
     }

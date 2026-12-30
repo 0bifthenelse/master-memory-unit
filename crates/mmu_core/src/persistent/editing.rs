@@ -80,7 +80,7 @@ impl MemoryStore {
         agent: &str,
     ) -> Result<EditedRecord, StoreError> {
         let path = rel.to_string_lossy();
-        let _guard = RecordLock::acquire(self, &path)?;
+        let guard = RecordLock::acquire(self, &path)?;
         let previous = self.read_record(rel)?;
         let journal = |new: Option<&MemoryRecord>, result: &str| {
             let entry = JournalEntry {
@@ -118,7 +118,7 @@ impl MemoryStore {
             apply_task_update(&mut record, task)?;
         }
         record.apply_write(normalized.content.clone(), agent);
-        self.replace_record(rel, &record, Some(&previous))?;
+        self.replace_record(rel, &record, Some(&previous), Some(&guard))?;
         journal(Some(&record), "OK");
         Ok(EditedRecord { record, normalized })
     }
@@ -127,11 +127,11 @@ impl MemoryStore {
     pub fn create_record(&self, rel: &Path, record: &MemoryRecord) -> Result<(), StoreError> {
         let path = rel.to_string_lossy();
         let full = self.record_path_for_read(rel)?;
-        let _guard = RecordLock::acquire(self, &path)?;
+        let guard = RecordLock::acquire(self, &path)?;
         if full.exists() {
             return Err(StoreError::AlreadyExists(path.to_string()));
         }
-        self.replace_record(rel, record, None)
+        self.replace_record(rel, record, None, Some(&guard))
     }
 }
 

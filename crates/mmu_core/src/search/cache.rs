@@ -8,11 +8,13 @@ use std::time::{Duration, Instant};
 
 const BUSY: &str = "SEARCH_INDEX_BUSY";
 /// A longer log is replaced by a new saved index. 256 KB are about 150 changes, read in 2 ms.
-const MAX_LOG_BYTES: usize = 256 * 1024;
+const MAX_LOG_BYTES: u64 = 256 * 1024;
 
 struct CachedIndex {
     generation: u64,
     index: SearchIndex,
+    /// Position in the change log after the applied entries. 0 when unknown.
+    log_end: u64,
 }
 
 /// Search index of this process. Key: store generation. Limit: one index. Changes of all writers come from the change log.
@@ -68,15 +70,28 @@ impl SearchCache {
             {
                 return Ok("memory");
             }
+            let log_end = self.cached.as_ref().map_or(0, |cached| cached.log_end);
             // Before the saved index: a writer of that index empties the log after it.
-            let log = ChangeLog::read(&store.search_dir());
+            let mut log = ChangeLog::read_from(&store.search_dir(), log_end);
             if self.catch_up(store, &log, generation) {
                 return Ok("memory");
             }
+            if log_end > 0 {
+                log = ChangeLog::read_from(&store.search_dir(), 0);
+                if self.catch_up(store, &log, generation) {
+                    return Ok("memory");
+                }
+            }
             // Released before the next index is loaded, so two never exist at once.
             self.cached = None;
-            self.cached = load_snapshot(&store.search_dir(), generation)
-                .map(|(generation, index)| CachedIndex { generation, index });
+            self.cached =
+                load_snapshot(&store.search_dir(), generation).map(|(generation, index)| {
+                    CachedIndex {
+                        generation,
+                        index,
+                        log_end: 0,
+                    }
+                });
             if self.catch_up(store, &log, generation) {
                 return Ok("persisted");
             }
@@ -106,9 +121,12 @@ impl SearchCache {
             }
         }
         cached.generation = generation;
-        if log.len() > MAX_LOG_BYTES {
+        cached.log_end = if log.len() > MAX_LOG_BYTES {
             save_base(store, cached);
-        }
+            0
+        } else {
+            log.end(generation)
+        };
         true
     }
 
@@ -126,7 +144,11 @@ impl SearchCache {
         if generation_of(store)? != generation {
             return Ok(None);
         }
-        let cached = self.cached.insert(CachedIndex { generation, index });
+        let cached = self.cached.insert(CachedIndex {
+            generation,
+            index,
+            log_end: 0,
+        });
         save_base(store, cached);
         Ok(Some(&cached.index))
     }

@@ -17,14 +17,20 @@ fn sync_dir(dir: &Path) {
 impl MemoryStore {
     /// Moves a record from `from` to `to` via an atomic same-filesystem
     /// rename. A valid envelope is rewritten after the rename so its
-    /// serialized PATH always matches its location.
-    pub fn move_record(&self, from: &Path, to: &Path) -> Result<(), StoreError> {
+    /// serialized PATH always matches its location. `held` is the lock of each
+    /// of the two paths that the search can see, when the caller has them.
+    pub fn move_record(
+        &self,
+        from: &Path,
+        to: &Path,
+        held: Option<&RecordLock>,
+    ) -> Result<(), StoreError> {
         let from_full = self.confined_record_path(from)?;
         if !from_full.is_file() {
             return Err(StoreError::NotFound(from.display().to_string()));
         }
         let to_full = self.confined_record_path(to)?;
-        self.relocate(from, &from_full, to, &to_full)
+        self.relocate(from, &from_full, to, &to_full, held)
     }
 
     /// Repair-only move that accepts legacy non-singular source components.
@@ -35,7 +41,7 @@ impl MemoryStore {
         if !from_full.is_file() {
             return Err(StoreError::NotFound(from.display().to_string()));
         }
-        self.relocate(from, &from_full, to, &to_full)
+        self.relocate(from, &from_full, to, &to_full, None)
     }
 
     fn relocate(
@@ -44,6 +50,7 @@ impl MemoryStore {
         from_full: &Path,
         to: &Path,
         to_full: &Path,
+        held: Option<&RecordLock>,
     ) -> Result<(), StoreError> {
         if to_full.exists() {
             return Err(StoreError::AlreadyExists(to.display().to_string()));
@@ -97,7 +104,7 @@ impl MemoryStore {
             if let Some(record) = moved.as_ref().filter(|_| to_visible) {
                 changes.push(Change::Put(record));
             }
-            mutation.commit(&changes)?;
+            mutation.commit(&changes, held)?;
         }
         Ok(())
     }
@@ -106,11 +113,11 @@ impl MemoryStore {
     /// relative path beneath `trash/`, and returns the trashed path.
     pub fn trash_record(&self, rel: &Path) -> Result<PathBuf, StoreError> {
         let rel_str = rel.to_string_lossy().to_string();
-        let _guard = RecordLock::acquire(self, &rel_str)?;
+        let guard = RecordLock::acquire(self, &rel_str)?;
 
         let record_before = self.read_record(rel).ok();
         let trashed = Path::new(TRASH_NAMESPACE).join(rel);
-        let result = self.move_record(rel, &trashed);
+        let result = self.move_record(rel, &trashed, Some(&guard));
 
         let _ = append_journal_entry(
             self,
@@ -136,10 +143,10 @@ impl MemoryStore {
     /// Moves `rel` back out of the trash namespace to its original path.
     pub fn restore_record(&self, rel: &Path) -> Result<(), StoreError> {
         let rel_str = rel.to_string_lossy().to_string();
-        let _guard = RecordLock::acquire(self, &rel_str)?;
+        let guard = RecordLock::acquire(self, &rel_str)?;
 
         let trashed = Path::new(TRASH_NAMESPACE).join(rel);
-        let result = self.move_record(&trashed, rel);
+        let result = self.move_record(&trashed, rel, Some(&guard));
 
         let _ = append_journal_entry(
             self,
@@ -171,7 +178,7 @@ impl MemoryStore {
         }
 
         let rel_str = rel.to_string_lossy().to_string();
-        let _guard = RecordLock::acquire(self, &rel_str)?;
+        let guard = RecordLock::acquire(self, &rel_str)?;
 
         let full = self.confined_record_path(rel)?;
         if !full.is_file() {
@@ -199,7 +206,7 @@ impl MemoryStore {
         );
 
         result?;
-        mutation.commit(&[])?;
+        mutation.commit(&[], Some(&guard))?;
         Ok(())
     }
 }

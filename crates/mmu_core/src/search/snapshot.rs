@@ -1,6 +1,6 @@
 //! The index on disk: one text file that all processes share. Its format never changes without a migration.
 use super::{PathMeta, SearchIndex, SEARCH_INDEX_FILE_NAME};
-use crate::persistent::atomic_write_bytes;
+use crate::persistent::atomic_write_derived;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::fs::File;
@@ -11,9 +11,10 @@ fn header(generation: u64) -> String {
     format!("TYPE=SEARCH_INDEX\nGENERATION={generation}\n")
 }
 
+/// Not synced: `load_snapshot` refuses a damaged file, and the records can build it again.
 pub(super) fn save_snapshot(dir: &Path, generation: u64, index: &SearchIndex) -> io::Result<()> {
     let bytes = serialize(generation, index);
-    atomic_write_bytes(dir, SEARCH_INDEX_FILE_NAME, bytes.as_bytes())
+    atomic_write_derived(dir, SEARCH_INDEX_FILE_NAME, bytes.as_bytes())
 }
 
 /// The saved index and its generation, unless it is newer than `up_to`.

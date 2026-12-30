@@ -1,5 +1,6 @@
 //! Record moves, deletes, restores and permanent purges.
 use crate::arguments::arg_str;
+use mmu_core::{RecordLock, StoreError};
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -10,18 +11,22 @@ impl crate::McpHandler {
         let to_path = arg_str(args, "to_path")?;
         self.check_not_reserved(&to_path)?;
 
-        // Locked and journaled here (not inside MemoryStore::move_record
-        // itself) because trash_record/restore_record already acquire this
-        // same per-path lock before calling move_record internally; locking
-        // inside move_record would deadlock those callers against
-        // themselves.
-        let _guard =
-            mmu_core::RecordLock::acquire(&self.store, &from_path).map_err(|e| e.to_string())?;
+        if from_path == to_path {
+            return Err(StoreError::AlreadyExists(to_path).to_string());
+        }
+
+        // Locked here, not inside MemoryStore::move_record: trash_record and
+        // restore_record call it with their own lock. Both paths are locked,
+        // so the order of their changes is known. Acquiring never waits, so
+        // two movers cannot block each other.
+        let lock = |path: &str| RecordLock::acquire(&self.store, path).map_err(|e| e.to_string());
+        let _from_guard = lock(&from_path)?;
+        let to_guard = lock(&to_path)?;
 
         let record_before = self.store.read_record(Path::new(&from_path)).ok();
-        let result = self
-            .store
-            .move_record(Path::new(&from_path), Path::new(&to_path));
+        let result =
+            self.store
+                .move_record(Path::new(&from_path), Path::new(&to_path), Some(&to_guard));
 
         let _ = mmu_core::append_journal_entry(
             &self.store,
