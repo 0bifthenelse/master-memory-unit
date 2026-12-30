@@ -1,11 +1,11 @@
 use crate::prompt_grammar::PromptCommand;
-use mmu_core::index::{aggregate_index, regenerate_index, update_indexes};
+use mmu_core::listing::{with_listing, Listing};
 use mmu_core::path_policy::PathPolicy;
 use mmu_core::persistent::{MemoryStore, StoreError};
 use mmu_core::record::MemoryRecord;
 use mmu_core::search::cache::SearchCache;
 use mmu_core::short_memory::{dedicated::redis_addr, ShortMemoryClient};
-use mmu_core::{matching_lines, ContentEdit, RecordEdit};
+use mmu_core::{matching_lines, ContentEdit, EditedRecord, RecordEdit};
 use std::path::Path;
 
 const PROMPT_AGENT: &str = "agent:memory_unit_prompt";
@@ -213,22 +213,37 @@ fn search_response(store: &MemoryStore, query: &str) -> PromptResponse {
     }
 }
 
+fn listing_response(
+    store: &MemoryStore,
+    search: &mut SearchCache,
+    namespace: &str,
+    show: impl FnOnce(&Listing) -> PromptResponse,
+) -> PromptResponse {
+    let policy = PathPolicy::new(store.root());
+    with_listing(store, &policy, search, namespace, show).unwrap_or_else(PromptResponse::Error)
+}
+
 /// Executes a parsed `PromptCommand` against the given store using only
 /// deterministic local retrieval and mutation primitives.
 /// Search-shaped commands that find nothing return `NoMatch` explicitly.
 pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptResponse {
     match cmd {
-        PromptCommand::List { namespace } => match aggregate_index(store, Path::new(namespace)) {
-            Ok(index) => PromptResponse::Listing {
-                namespace: index.namespace,
-                entries: index
-                    .entries
-                    .into_iter()
-                    .map(|e| (format!("{:?}", e.kind), e.name, e.summary))
-                    .collect(),
-            },
-            Err(e) => PromptResponse::Error(e.to_string()),
-        },
+        PromptCommand::List { namespace } => {
+            listing_response(store, &mut SearchCache::default(), namespace, |listing| {
+                let rows = listing.rows.values();
+                PromptResponse::Listing {
+                    namespace: listing.namespace.to_string(),
+                    entries: rows
+                        .map(|row| {
+                            let kind = if row.is_dir { "Dir" } else { "Memory" };
+                            let [kind, name, summary] =
+                                [kind, row.name, row.summary].map(str::to_string);
+                            (kind, name, summary)
+                        })
+                        .collect(),
+                }
+            })
+        }
         PromptCommand::Show { path } => match store.read_record(Path::new(path)) {
             Ok(record) => PromptResponse::RecordShown {
                 path: record.path,
@@ -246,23 +261,29 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
         PromptCommand::Search { terms } => search_response(store, terms),
         PromptCommand::WhatDoIKnowAbout { term } => search_response(store, term),
         PromptCommand::WhereIsStored { term } => search_response(store, term),
-        PromptCommand::Index { namespace } => match regenerate_index(store, Path::new(namespace)) {
-            Ok(index) => PromptResponse::IndexRebuilt {
-                namespace: index.namespace,
-                direct_dir_count: index.direct_dir_count,
-                direct_memory_count: index.direct_memory_count,
-                recursive_memory_count: index.recursive_memory_count,
-            },
-            Err(e) => PromptResponse::Error(e.to_string()),
-        },
-        PromptCommand::Stats => match aggregate_index(store, Path::new("")) {
-            Ok(index) => PromptResponse::StatsReport {
-                recursive_memory_count: index.recursive_memory_count,
-                recursive_bytes: index.recursive_bytes,
-                recursive_tokens: index.recursive_tokens,
-            },
-            Err(e) => PromptResponse::Error(e.to_string()),
-        },
+        PromptCommand::Index { namespace } => {
+            let mut search = SearchCache::default();
+            if let Err(e) = search.reindex(store, &PathPolicy::new(store.root())) {
+                return PromptResponse::Error(e);
+            }
+            listing_response(store, &mut search, namespace, |listing| {
+                PromptResponse::IndexRebuilt {
+                    namespace: listing.namespace.to_string(),
+                    direct_dir_count: listing.dir_count as u64,
+                    direct_memory_count: listing.memory_count as u64,
+                    recursive_memory_count: listing.record_count,
+                }
+            })
+        }
+        PromptCommand::Stats => {
+            listing_response(store, &mut SearchCache::default(), "", |listing| {
+                PromptResponse::StatsReport {
+                    recursive_memory_count: listing.record_count,
+                    recursive_bytes: listing.bytes,
+                    recursive_tokens: listing.tokens,
+                }
+            })
+        }
         PromptCommand::CacheStats => {
             match redis_addr().and_then(|addr| ShortMemoryClient::new(&addr)) {
                 Ok(mut redis) => match redis.memory_stats() {
@@ -301,10 +322,7 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                 content.clone(),
             );
             let rel = Path::new(&path);
-            match store
-                .create_record(rel, &record)
-                .and_then(|()| update_indexes(store, &[rel]))
-            {
+            match store.create_record(rel, &record) {
                 Ok(()) => PromptResponse::Written {
                     path: record.path,
                     revision: record.revision,
@@ -327,11 +345,8 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                 content: ContentEdit::Append(content),
                 ..RecordEdit::default()
             };
-            let edited = store
-                .edit_record(rel, current.revision, edit, PROMPT_AGENT)
-                .and_then(|edited| update_indexes(store, &[rel]).map(|()| edited.record));
-            match edited {
-                Ok(record) => PromptResponse::Appended {
+            match store.edit_record(rel, current.revision, edit, PROMPT_AGENT) {
+                Ok(EditedRecord { record, .. }) => PromptResponse::Appended {
                     path: record.path,
                     revision: record.revision,
                     content_sha256: record.content_sha256,
@@ -346,12 +361,9 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                     query: path.clone(),
                 };
             };
-            match update_indexes(store, &[rel, &trashed]) {
-                Ok(()) => PromptResponse::Trashed {
-                    path: path.clone(),
-                    trashed_path: trashed.to_string_lossy().to_string(),
-                },
-                Err(e) => PromptResponse::Error(e.to_string()),
+            PromptResponse::Trashed {
+                path: path.clone(),
+                trashed_path: trashed.to_string_lossy().to_string(),
             }
         }
         PromptCommand::Restore { path } => {
@@ -361,10 +373,7 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
                     query: path.clone(),
                 };
             }
-            match update_indexes(store, &[rel, &Path::new("trash").join(rel)]) {
-                Ok(()) => PromptResponse::Restored { path: path.clone() },
-                Err(e) => PromptResponse::Error(e.to_string()),
-            }
+            PromptResponse::Restored { path: path.clone() }
         }
         PromptCommand::Help => PromptResponse::Help(HELP_TEXT.to_string()),
         PromptCommand::Exit => PromptResponse::Help(String::new()),

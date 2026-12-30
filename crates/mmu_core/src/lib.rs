@@ -3,8 +3,8 @@ pub mod activity_bus;
 pub mod answer;
 pub mod context;
 pub mod graph;
-pub mod index;
 pub mod leak_audit;
+pub mod listing;
 pub mod parallel;
 pub mod path_policy;
 pub mod paths;
@@ -19,10 +19,8 @@ pub use activity::{ActivityEvent, ActivityEventType, OpIdGen};
 pub use activity_bus::{ActivityPublisher, ActivityScope, ActivitySubscriber, ActivityWireEvent};
 pub use answer::{AnswerFormat, ServerSettings};
 pub use context::{build_context_pack, ContextChunk, ContextPack};
-pub use index::{
-    aggregate_index, regenerate_index, update_indexes, EntryKind, IndexEntry, IndexFile,
-};
 pub use leak_audit::{default_risk_dirs, scan_default_risk_dirs, scan_for_leaks, LeakHit};
+pub use listing::{list_children, with_listing, Listing, Row};
 pub use parallel::map_parallel;
 pub use path_policy::{
     default_skip_top_level_dirs, is_top_level_reserved_dir, PathClassification, PathPolicy,

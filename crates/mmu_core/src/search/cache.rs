@@ -28,7 +28,7 @@ fn generation_of(store: &MemoryStore) -> Result<u64, String> {
 }
 
 /// Waits up to 5 seconds until no writer is between its record and its generation.
-pub fn wait_for_clean_search(store: &MemoryStore) -> Result<(), String> {
+fn wait_for_clean_search(store: &MemoryStore) -> Result<(), String> {
     let deadline = Instant::now() + Duration::from_secs(5);
     while store
         .search_dirty_token_count()
@@ -95,7 +95,7 @@ impl SearchCache {
             if self.catch_up(store, &log, generation) {
                 return Ok("persisted");
             }
-            if self.rebuild(store, policy, generation)?.is_some() {
+            if self.rebuild(store, policy, generation)? {
                 return Ok("rebuilt");
             }
         }
@@ -130,19 +130,33 @@ impl SearchCache {
         true
     }
 
-    /// Reads every record and saves the index for `generation`. `None` when a writer moved the store meanwhile.
-    pub fn rebuild(
+    /// Moves the generation, so that no process goes on with an older index, and reads every record.
+    /// Returns the new generation, or `SEARCH_INDEX_BUSY` when writers never paused.
+    pub fn reindex(&mut self, store: &MemoryStore, policy: &PathPolicy) -> Result<u64, String> {
+        wait_for_clean_search(store)?;
+        store.bump_generation().map_err(|error| error.to_string())?;
+        for _attempt in 0..3 {
+            let generation = generation_of(store)?;
+            if self.rebuild(store, policy, generation)? {
+                return Ok(generation);
+            }
+        }
+        Err(BUSY.to_string())
+    }
+
+    /// Reads every record and saves the index for `generation`. False when a writer moved the store meanwhile.
+    fn rebuild(
         &mut self,
         store: &MemoryStore,
         policy: &PathPolicy,
         generation: u64,
-    ) -> Result<Option<&SearchIndex>, String> {
+    ) -> Result<bool, String> {
         self.cached = None;
         let index = SearchIndex::build_from_store_with_policy(store, policy)
             .map_err(|error| error.to_string())?;
         wait_for_clean_search(store)?;
         if generation_of(store)? != generation {
-            return Ok(None);
+            return Ok(false);
         }
         let cached = self.cached.insert(CachedIndex {
             generation,
@@ -150,7 +164,7 @@ impl SearchCache {
             log_end: 0,
         });
         save_base(store, cached);
-        Ok(Some(&cached.index))
+        Ok(true)
     }
 }
 

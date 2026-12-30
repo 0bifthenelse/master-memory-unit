@@ -44,11 +44,17 @@ fn watcher_does_not_watch_reserved_dirs() {
 }
 
 #[test]
-fn watcher_starts_or_reports_an_error() {
+fn a_moved_generation_is_one_change_of_the_root() {
     let (store, dir) = temp_store();
     let policy = PathPolicy::new(store.root());
-    let result = MemoryWatcher::start(&store, policy);
-    assert!(result.is_ok() || result.is_err());
+    // Some build machines have no filesystem events.
+    if let Ok(mut watcher) = MemoryWatcher::start(&store, policy) {
+        assert_eq!(watcher.find_foreign_change(), None);
+        store.bump_generation().unwrap();
+        let change = FsEvent::Modified(store.root().to_path_buf());
+        assert_eq!(watcher.find_foreign_change(), Some(change));
+        assert_eq!(watcher.find_foreign_change(), None);
+    }
     fs::remove_dir_all(&dir).ok();
 }
 

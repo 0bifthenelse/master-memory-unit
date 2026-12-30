@@ -78,7 +78,7 @@ Arguments with `?` are optional.
 |---|---|---|
 | `memory_initialize` | none | Returns the memory root and the features of the server |
 | `memory_list` | `namespace` | Lists the direct children of a folder |
-| `memory_get_index` | `namespace` | Reads the stored index of a folder |
+| `memory_get_index` | `namespace` | Same as `memory_list` |
 | `memory_search` | `query`, `tag_filter?`, `namespace_filter?`, `include_content?`, `max_results?` = 10, `cursor?` | Finds records by words in path, summary, tags and text, and returns the matching lines |
 | `memory_context_pack` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 2000, `max_results?` = 8 | Returns the best records for a query, inside a token budget |
 | `memory_read` | `path`, `metadata_only?`, `summary_only?`, `max_bytes?`, `max_tokens?`, `cursor?`, `expected_revision?` | Reads one record |
@@ -92,7 +92,7 @@ Arguments with `?` are optional.
 | `memory_prune_empty` | `namespace?`, `confirm` | Removes empty folders |
 | `memory_validate` | `namespace` | Reports wrong names and damaged records |
 | `memory_normalize` | `action`, `namespaces?`, `expected_manifest_sha256?`, `transaction_id?`, `agent?` | Corrects dashes and names in old records, with a way back |
-| `memory_reindex` | `namespace` | Builds all indexes again |
+| `memory_reindex` | `namespace` | Builds the search index again from the record files, and deletes the `INDEX` files of versions before 0.4 |
 | `memory_stats` | `namespace?` | Counts records, bytes and tokens |
 | `memory_history` | `path`, `max_results?` = 50 | Lists the newest changes of a record, oldest first |
 | `memory_leak_audit` | `scan_dirs?`, `max_depth?` | Searches for record files outside the memory root |

@@ -1,9 +1,7 @@
 //! Maintenance tool tests: prune, validate, reindex and leak audit.
 use super::{call_payload, temp_handler};
 use crate::McpHandler;
-use mmu_core::regenerate_index;
 use serde_json::{json, Value};
-use std::path::Path;
 
 #[test]
 fn prune_empty_removes_only_confirmed_index_only_namespaces() {
@@ -25,7 +23,6 @@ fn prune_empty_removes_only_confirmed_index_only_namespaces() {
     std::fs::create_dir_all(dir.join("linked")).unwrap();
     std::os::unix::fs::symlink(dir.join("active"), dir.join("linked/active_link")).unwrap();
     std::fs::create_dir_all(dir.join("trash/empty")).unwrap();
-    regenerate_index(&handler.store, Path::new("")).unwrap();
 
     let unconfirmed = handler
         .handle_request(

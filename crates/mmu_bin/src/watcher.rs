@@ -17,15 +17,15 @@ pub enum FsEvent {
 
 /// A filesystem watcher that monitors the memory root for changes.
 /// Excludes /master/memory/unit and all descendants before registering
-/// watches. Falls back to periodic polling when native notifications
-/// are unavailable.
+/// watches. Compares the search generation each minute, for changes
+/// without a native notification.
 pub struct MemoryWatcher {
-    root: PathBuf,
-    policy: PathPolicy,
+    store: MemoryStore,
     events_rx: mpsc::Receiver<FsEvent>,
     last_scan: Instant,
     poll_interval: Duration,
-    directory_snapshot: std::collections::BTreeSet<PathBuf>,
+    /// Search generation at the last look.
+    generation: u64,
 }
 
 impl MemoryWatcher {
@@ -55,14 +55,14 @@ impl MemoryWatcher {
             }
         }
 
-        let directory_snapshot = collect_watched_directories(&root, &policy);
+        let store = MemoryStore::open(&root).map_err(|error| error.to_string())?;
+        let generation = store.search_generation().unwrap_or(0);
         Ok(MemoryWatcher {
-            root,
-            policy,
+            store,
             events_rx: event_rx,
             last_scan: Instant::now(),
             poll_interval: Duration::from_secs(60),
-            directory_snapshot,
+            generation,
         })
     }
 
@@ -74,37 +74,8 @@ impl MemoryWatcher {
         let mut seen = std::collections::HashSet::new();
 
         while let Ok(event) = self.events_rx.try_recv() {
-            // Two kinds of noise must never reach the caller as a
-            // "something changed" signal:
-            //
-            // 1. `Modified(directory)` for ANY directory (not just root).
-            //    Real inotify reports `Modified` on a directory whenever
-            //    any entry inside it changes -- including our own
-            //    `regenerate_index` writes to that directory's INDEX
-            //    file. Trusting it created a self-feeding loop: reconcile
-            //    -> write a directory's INDEX -> that directory's mtime
-            //    bumps -> watcher reports Modified(directory) -> treated
-            //    as a change -> reconcile again, forever, at poll cadence
-            //    (first discovered at the root; the same mechanism
-            //    equally applies to every subdirectory a reconciliation
-            //    touches, e.g. writing `alpha/INDEX` bumps `alpha`'s own
-            //    mtime). No legitimate signal is lost: a genuinely added
-            //    or removed subdirectory is independently reported via
-            //    `Created`/`Removed` on the child's own path, and record
-            //    content changes via `Created`/`Removed`/`Modified` on
-            //    the record's own (file) path -- never solely via a
-            //    directory-level `Modified`.
-            // 2. Events on INDEX/TXN_* artifact paths (write-mechanics
-            //    byproducts, not user content) -- these fire on *every*
-            //    write, including genuine ones, and must not themselves
-            //    count as "content changed" or every real write would
-            //    double-trigger via its own bookkeeping.
-            //
-            // Everything that survives this filter is a real content or
-            // topology event and is trusted directly by callers (no
-            // separate `force_scan` confirmation needed -- `force_scan`
-            // only diffs directory sets, so it cannot see file-level
-            // record changes at all).
+            // `Modified` of a folder follows each change of a file in it, and that file has its own
+            // event. `TXN_*` files are a step of each write. Neither is a content change.
             let path = match &event {
                 FsEvent::Created(p) | FsEvent::Removed(p) | FsEvent::Modified(p) => p,
                 FsEvent::Renamed(_, to) => to,
@@ -127,46 +98,22 @@ impl MemoryWatcher {
 
         if self.last_scan.elapsed() >= self.poll_interval {
             self.last_scan = Instant::now();
-            events.extend(self.force_scan());
+            events.extend(self.find_foreign_change());
         }
 
         events
     }
 
-    /// Forces a fallback topology scan now.
-    pub fn force_scan(&mut self) -> Vec<FsEvent> {
-        let current = collect_watched_directories(&self.root, &self.policy);
-        if current == self.directory_snapshot {
-            return Vec::new();
+    /// Each change of a record moves the search generation, also from another machine on a network
+    /// folder, where no filesystem event arrives.
+    fn find_foreign_change(&mut self) -> Option<FsEvent> {
+        let generation = self.store.search_generation().ok()?;
+        if generation == self.generation {
+            return None;
         }
-        self.directory_snapshot = current;
-        vec![FsEvent::Modified(self.root.clone())]
+        self.generation = generation;
+        Some(FsEvent::Modified(self.store.root().to_path_buf()))
     }
-}
-
-fn collect_watched_directories(
-    root: &Path,
-    policy: &PathPolicy,
-) -> std::collections::BTreeSet<PathBuf> {
-    let mut directories = std::collections::BTreeSet::new();
-    let mut pending = vec![root.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        if !policy.should_watch(&directory) || !directories.insert(directory.clone()) {
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&directory) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                let path = entry.path();
-                if policy.should_watch(&path) {
-                    pending.push(path);
-                }
-            }
-        }
-    }
-    directories
 }
 
 mod notify_impl {

@@ -1,7 +1,7 @@
 use super::editing::{ContentEdit, RecordEdit};
 use super::*;
 
-pub(super) fn temp_store() -> (MemoryStore, PathBuf) {
+pub(crate) fn temp_store() -> (MemoryStore, PathBuf) {
     let dir = std::env::temp_dir().join(format!(
         "mmu_persistent_test_{}_{}",
         std::process::id(),

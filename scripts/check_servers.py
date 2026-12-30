@@ -232,7 +232,11 @@ def check_words(setup):
         with Server(setup.programs / "master-memory-unit", setup.env(setup.memory / "app")) as nested:
             nested.call("memory_write", path="project/x/NOTE", summary="s", content="narwhal", agent=AGENT)
             check("record in its own store", len(nested.call("memory_search", query="narwhal")["hits"]), 1)
+        old_files = [setup.memory / folder / "INDEX" for folder in ("project/two_part", "app/project/x")]
+        for file in old_files:
+            file.write_text("TYPE=INDEX\n")
         server.call("memory_reindex", namespace="")
+        check("old INDEX files, own and in a nested store", [file.exists() for file in old_files], [False, True])
         check("record of a nested store", server.call("memory_search", query="narwhal")["hits"], [])
 
         chunks = server.call("memory_context_pack", query=SEED_QUERY)["chunks"]

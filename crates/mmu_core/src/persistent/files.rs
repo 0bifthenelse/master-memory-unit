@@ -1,7 +1,7 @@
 use super::{MemoryStore, StoreError};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,9 +137,16 @@ pub(super) fn atomic_write_bytes_with_metadata(
     let txn_path = dir.join(&txn_name);
 
     {
-        let mut file = File::create(&txn_path)?;
-        let mode = expected.map(|metadata| metadata.mode).unwrap_or(FILE_MODE);
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
+        let mut file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(FILE_MODE)
+            .open(&txn_path)?;
+        let mode = expected.map_or(FILE_MODE, |metadata| metadata.mode);
+        if mode != FILE_MODE {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
         file.write_all(contents)?;
         if fsync {
             file.sync_all()?;
@@ -160,13 +167,6 @@ pub(super) fn atomic_write_bytes_with_metadata(
     if fsync {
         if let Ok(dir_handle) = File::open(dir) {
             dir_handle.sync_all()?;
-        }
-    }
-
-    if let Some(expected) = expected {
-        let actual = FileMetadata::from_metadata(&fs::symlink_metadata(&target)?);
-        if actual != expected {
-            return Err(metadata_mismatch(&target, expected, actual));
         }
     }
 

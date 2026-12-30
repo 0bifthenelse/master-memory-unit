@@ -1,7 +1,6 @@
-//! `memory_initialize`, `memory_read`, `memory_stats` and `memory_history`.
+//! `memory_initialize`, `memory_read` and `memory_history`.
 use crate::arguments::arg_str;
 use crate::SERVER_VERSION;
-use mmu_core::aggregate_index;
 use serde_json::{json, Value};
 use std::path::Path;
 
@@ -113,38 +112,6 @@ impl crate::McpHandler {
             answer["truncated"] = json!(true);
         }
         Ok(answer)
-    }
-
-    pub(crate) fn tool_memory_stats(&self, args: &Value) -> Result<Value, String> {
-        let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
-        self.check_namespace_not_reserved(namespace)?;
-        let mut index =
-            aggregate_index(&self.store, Path::new(namespace)).map_err(|e| e.to_string())?;
-
-        if namespace.is_empty() {
-            index
-                .entries
-                .retain(|e| !mmu_core::default_skip_top_level_dirs().contains(&e.name.as_str()));
-            index.direct_dir_count = index
-                .entries
-                .iter()
-                .filter(|e| matches!(e.kind, mmu_core::EntryKind::Dir))
-                .count() as u64;
-            index.direct_memory_count = index
-                .entries
-                .iter()
-                .filter(|e| matches!(e.kind, mmu_core::EntryKind::Memory))
-                .count() as u64;
-        }
-
-        Ok(json!({
-            "namespace": index.namespace,
-            "recursive_memory_count": index.recursive_memory_count,
-            "recursive_bytes": index.recursive_bytes,
-            "recursive_tokens": index.recursive_tokens,
-            "direct_dir_count": index.direct_dir_count,
-            "direct_memory_count": index.direct_memory_count,
-        }))
     }
 
     pub(crate) fn tool_memory_history(&self, args: &Value) -> Result<Value, String> {

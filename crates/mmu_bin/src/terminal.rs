@@ -154,10 +154,7 @@ pub(crate) fn run_tui() -> io::Result<()> {
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Down | KeyCode::Char('j') => app.tree.move_down(),
                     KeyCode::Up | KeyCode::Char('k') => app.tree.move_up(),
-                    KeyCode::Enter => {
-                        app.tree.toggle_expand(&app.store);
-                        app.visible_count = app.tree.entries.len();
-                    }
+                    KeyCode::Enter => app.toggle_expand(),
                     KeyCode::Char('g') => app.graph = Some(GraphView::open(&app)),
                     KeyCode::Char('d') => {
                         // Toggle inspector

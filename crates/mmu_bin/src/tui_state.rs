@@ -1,5 +1,5 @@
-use mmu_core::index::aggregate_index;
 use mmu_core::persistent::MemoryStore;
+use mmu_core::{list_children, Row, SearchIndex};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -35,8 +35,7 @@ pub struct TreeEntry {
 
 /// Pure, terminal-independent navigation state for the MEMORY_UNIT TUI's
 /// namespace tree. Directories are lazily expanded: their children are only
-/// loaded (via `aggregate_index`) the moment the operator expands them, so
-/// opening the tree never triggers a full recursive scan.
+/// listed (from the search index) the moment the operator expands them.
 ///
 /// `entries` is the canonical lazily expanded DFS preorder and always contains
 /// every expanded row. `visible` contains the subset of entry indices that
@@ -67,68 +66,43 @@ fn join_path(parent: &str, name: &str) -> String {
     }
 }
 
-fn load_children(store: &MemoryStore, namespace: &str, depth: usize) -> Vec<TreeEntry> {
-    let index = match aggregate_index(store, Path::new(namespace)) {
-        Ok(index) => index,
-        Err(_) => return Vec::new(),
-    };
-    index
-        .entries
-        .into_iter()
-        .map(|e| TreeEntry {
-            depth,
-            kind: match e.kind {
-                mmu_core::index::EntryKind::Dir => TreeEntryKind::Dir,
-                mmu_core::index::EntryKind::Memory => TreeEntryKind::Memory,
-            },
-            name: e.name.clone(),
-            path: join_path(namespace, &e.name),
-            summary: e.summary,
-            expanded: false,
-            child_count: e.child_count,
-            recursive_record_count: e.recursive_record_count,
-            content_bytes: e.content_bytes,
-            token_estimate: e.token_estimate,
-            revision: e.revision,
-            last_write: e.last_write,
-            hash_prefix: e.hash_prefix,
-        })
-        .collect()
+fn tree_entry(row: &Row, namespace: &str, depth: usize) -> TreeEntry {
+    TreeEntry {
+        depth,
+        kind: if row.is_dir {
+            TreeEntryKind::Dir
+        } else {
+            TreeEntryKind::Memory
+        },
+        name: row.name.to_string(),
+        path: join_path(namespace, row.name),
+        summary: row.summary.to_string(),
+        expanded: false,
+        child_count: row.child_count,
+        recursive_record_count: row.record_count,
+        content_bytes: row.bytes,
+        token_estimate: row.tokens,
+        revision: row.revision,
+        last_write: row.last_write.to_string(),
+        hash_prefix: row.hash.to_string(),
+    }
 }
 
-/// Recursively materialize every child reachable from `aggregate_index` in DFS preorder.
-/// Returns entries for all nested namespaces and memory records under `namespace`.
-/// Stops only when an index cannot be aggregated (matching `load_children` behavior).
-fn load_children_recursive(store: &MemoryStore, namespace: &str, depth: usize) -> Vec<TreeEntry> {
-    let index = match aggregate_index(store, Path::new(namespace)) {
-        Ok(index) => index,
-        Err(_) => return Vec::new(),
-    };
+/// Folders without records do not appear.
+fn load_children(index: &SearchIndex, namespace: &str, depth: usize) -> Vec<TreeEntry> {
+    let listing = list_children(index.records(), namespace, &[]);
+    let rows = listing.rows.values();
+    rows.map(|row| tree_entry(row, namespace, depth)).collect()
+}
+
+/// All folders and records below `namespace`, each folder before its children.
+fn load_children_recursive(index: &SearchIndex, namespace: &str, depth: usize) -> Vec<TreeEntry> {
     let mut result = Vec::new();
-    for e in &index.entries {
-        let child_path = join_path(namespace, &e.name);
-        let entry = TreeEntry {
-            depth,
-            kind: match e.kind {
-                mmu_core::index::EntryKind::Dir => TreeEntryKind::Dir,
-                mmu_core::index::EntryKind::Memory => TreeEntryKind::Memory,
-            },
-            name: e.name.clone(),
-            path: child_path.clone(),
-            summary: e.summary.clone(),
-            expanded: false,
-            child_count: e.child_count,
-            recursive_record_count: e.recursive_record_count,
-            content_bytes: e.content_bytes,
-            token_estimate: e.token_estimate,
-            revision: e.revision,
-            last_write: e.last_write.clone(),
-            hash_prefix: e.hash_prefix.clone(),
-        };
+    for entry in load_children(index, namespace, depth) {
+        let folder = (entry.kind == TreeEntryKind::Dir).then(|| entry.path.clone());
         result.push(entry);
-        if e.kind == mmu_core::index::EntryKind::Dir {
-            let children = load_children_recursive(store, &child_path, depth + 1);
-            result.extend(children);
+        if let Some(folder) = folder {
+            result.append(&mut load_children_recursive(index, &folder, depth + 1));
         }
     }
     result
@@ -175,8 +149,8 @@ fn ancestor_closure(entries: &[TreeEntry], indices: &[usize]) -> Vec<usize> {
 impl TuiState {
     /// Builds the initial state showing only the root namespace's direct
     /// children, all collapsed.
-    pub fn open(store: &MemoryStore) -> Self {
-        let entries = load_children(store, "", 0);
+    pub fn open(index: &SearchIndex) -> Self {
+        let entries = load_children(index, "", 0);
         let all = compute_all_indices(&entries);
         TuiState {
             entries,
@@ -264,7 +238,7 @@ impl TuiState {
     /// Rebuilds the tree, preserving expansion state, restoring selection
     /// by path, and optionally applying a filter.
     pub fn reopen(
-        store: &MemoryStore,
+        index: &SearchIndex,
         expanded: &BTreeSet<String>,
         filter_path: Option<&str>,
     ) -> Self {
@@ -273,9 +247,9 @@ impl TuiState {
         let has_filter = filter_path.is_some_and(|f| !f.is_empty());
 
         let entries = if has_filter {
-            load_children_recursive(store, "", 0)
+            load_children_recursive(index, "", 0)
         } else {
-            load_children(store, "", 0)
+            load_children(index, "", 0)
         };
         let mut state = TuiState {
             entries,
@@ -288,7 +262,7 @@ impl TuiState {
         if !has_filter {
             // Restore expansion for each stored path that still exists
             for path in expanded {
-                state.reveal_path(store, path);
+                state.reveal_path(index, path);
             }
             state.visible = compute_all_indices(&state.entries);
             state.display = state.visible.clone();
@@ -322,7 +296,7 @@ impl TuiState {
     /// Lazily expands directories along the given path so the leaf becomes
     /// visible. Returns true if any expansion occurred. Never collapses
     /// anything. No-op for paths that don't exist in the store.
-    pub fn reveal_path(&mut self, store: &MemoryStore, path: &str) -> bool {
+    pub fn reveal_path(&mut self, index: &SearchIndex, path: &str) -> bool {
         if path.is_empty() {
             return false;
         }
@@ -350,7 +324,7 @@ impl TuiState {
                     // Expand it
                     let namespace = self.entries[idx].path.clone();
                     let depth = self.entries[idx].depth;
-                    let children = load_children(store, &namespace, depth + 1);
+                    let children = load_children(index, &namespace, depth + 1);
                     self.entries[idx].expanded = true;
                     let insert_at = idx + 1;
                     for (offset, child) in children.into_iter().enumerate() {
@@ -372,7 +346,7 @@ impl TuiState {
     /// Expands the selected directory in place, inserting its children
     /// immediately after it, or collapses it if already expanded (removing
     /// its previously-inserted descendants). No-op for memory-record rows.
-    pub fn toggle_expand(&mut self, store: &MemoryStore) {
+    pub fn toggle_expand(&mut self, index: &SearchIndex) {
         let Some(entry) = self.entries.get(self.selected) else {
             return;
         };
@@ -392,7 +366,7 @@ impl TuiState {
         } else {
             let namespace = entry.path.clone();
             let depth = entry.depth;
-            let children = load_children(store, &namespace, depth + 1);
+            let children = load_children(index, &namespace, depth + 1);
             self.entries[self.selected].expanded = true;
             let insert_at = self.selected + 1;
             for (offset, child) in children.into_iter().enumerate() {

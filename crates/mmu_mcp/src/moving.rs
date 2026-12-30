@@ -46,7 +46,6 @@ impl crate::McpHandler {
         );
 
         result.map_err(|e| e.to_string())?;
-        self.after_mutation(&[Path::new(&from_path), Path::new(&to_path)])?;
 
         Ok(json!({
             "from_path": from_path,
@@ -63,7 +62,6 @@ impl crate::McpHandler {
             .store
             .trash_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
-        self.after_mutation(&[Path::new(&path), &trashed])?;
 
         Ok(json!({
             "path": path,
@@ -75,12 +73,10 @@ impl crate::McpHandler {
     pub(crate) fn tool_memory_restore(&mut self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
-        let trashed_str = format!("trash/{path}");
 
         self.store
             .restore_record(Path::new(&path))
             .map_err(|e| e.to_string())?;
-        self.after_mutation(&[Path::new(&path), Path::new(&trashed_str)])?;
 
         Ok(json!({
             "path": path,
@@ -104,7 +100,6 @@ impl crate::McpHandler {
         self.store
             .purge_record(Path::new(&trashed_path))
             .map_err(|e| e.to_string())?;
-        self.after_mutation(&[Path::new(&trashed_path)])?;
 
         Ok(json!({
             "trashed_path": trashed_path,

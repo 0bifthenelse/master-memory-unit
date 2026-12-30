@@ -2,8 +2,8 @@
 use crate::arguments::arg_str;
 use crate::tasks::task_args;
 use mmu_core::{
-    normalize_record_input, normalize_tags, update_indexes, ContentEdit, EditedRecord,
-    MemoryRecord, NormalizedRecordInput, RecordEdit, StoreError,
+    normalize_record_input, normalize_tags, ContentEdit, EditedRecord, MemoryRecord,
+    NormalizedRecordInput, RecordEdit, StoreError,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -120,7 +120,6 @@ impl crate::McpHandler {
                 }
                 other => other.to_string(),
             })?;
-        self.after_mutation(&[Path::new(&path)])?;
 
         let mut answer = normalized_answer(&record, &normalized);
         answer["action"] = json!("created");
@@ -139,7 +138,6 @@ impl crate::McpHandler {
         let rel = Path::new(&path);
         match self.store.edit_record(rel, expected, edit, &agent) {
             Ok(EditedRecord { record, normalized }) => {
-                self.after_mutation(&[rel])?;
                 let mut answer = normalized_answer(&record, &normalized);
                 answer["status"] = json!(record.status);
                 answer["date"] = json!(record.date);
@@ -194,10 +192,5 @@ impl crate::McpHandler {
             return Err("INVALID_EDIT: nothing to change".to_string());
         }
         self.apply_edit(args, edit, "updated")
-    }
-
-    /// Refreshes the INDEX files above changed records. The search index learns the change from the change log.
-    pub(crate) fn after_mutation(&self, paths: &[&Path]) -> Result<(), String> {
-        update_indexes(&self.store, paths).map_err(|e| e.to_string())
     }
 }

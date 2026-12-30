@@ -1,7 +1,6 @@
 //! Prune, validate, reindex and leak-audit tools and their directory walkers.
 use crate::arguments::arg_str;
-use mmu_core::search::cache::wait_for_clean_search;
-use mmu_core::{map_parallel, regenerate_index, MemoryRecord, MemoryStore};
+use mmu_core::{map_parallel, MemoryRecord};
 use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,33 +85,19 @@ impl crate::McpHandler {
         let namespace = args.get("namespace").and_then(Value::as_str).unwrap_or("");
         self.check_namespace_not_reserved(namespace)?;
 
-        wait_for_clean_search(&self.store)?;
         let recovered_locks =
             mmu_core::recover_abandoned_locks(&self.store, mmu_core::LOCK_MAX_AGE_SECONDS)
                 .unwrap_or(0);
-
-        // No process may go on with an index from before.
-        self.store
-            .bump_generation()
-            .map_err(|error| error.to_string())?;
-        for _attempt in 0..3 {
-            let generation = self
-                .store
-                .search_generation()
-                .map_err(|error| error.to_string())?;
-            rebuild_indexes_recursive(&self.store, self.store.root(), Path::new(""))?;
-            let Some(index) = self.search.rebuild(&self.store, &self.policy, generation)? else {
-                continue;
-            };
-            return Ok(json!({
-                "namespace": namespace,
-                "indexed_paths": index.len(),
-                "generation": generation,
-                "recovered_abandoned_locks": recovered_locks,
-                "action": "reindexed",
-            }));
-        }
-        Err("SEARCH_INDEX_BUSY".to_string())
+        let generation = self.search.reindex(&self.store, &self.policy)?;
+        mmu_core::listing::delete_old_index_files(&self.store).map_err(|e| e.to_string())?;
+        let (index, _, _) = self.search.fresh(&self.store, &self.policy)?;
+        Ok(json!({
+            "namespace": namespace,
+            "indexed_paths": index.len(),
+            "generation": generation,
+            "recovered_abandoned_locks": recovered_locks,
+            "action": "reindexed",
+        }))
     }
 
     pub(crate) fn tool_memory_leak_audit(&self, args: &Value) -> Result<Value, String> {
@@ -136,41 +121,6 @@ impl crate::McpHandler {
             })).collect::<Vec<_>>(),
         }))
     }
-}
-
-/// Writes the INDEX of each folder after those of its child folders, because it adds up their counts.
-fn rebuild_indexes_recursive(
-    store: &MemoryStore,
-    dir: &Path,
-    relative: &Path,
-) -> Result<(), String> {
-    let has_reserved_children = relative.as_os_str().is_empty() || is_nested_store(dir);
-    let entries =
-        fs::read_dir(dir).map_err(|error| format!("cannot read {}: {error}", dir.display()))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let file_type = entry.file_type().map_err(|error| error.to_string())?;
-        if !file_type.is_dir() {
-            continue;
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        if has_reserved_children && mmu_core::default_skip_top_level_dirs().contains(&name.as_str())
-        {
-            continue;
-        }
-        // Directories with non-canonical names are not namespaces here.
-        if !mmu_core::is_valid_dir_name(&name) || !mmu_core::is_singular_name(&name) {
-            continue;
-        }
-        rebuild_indexes_recursive(store, &entry.path(), &relative.join(&name))?;
-    }
-    regenerate_index(store, relative).map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-/// True for the root folder of a memory store. An ordinary folder may have a child named `internal`.
-pub(crate) fn is_nested_store(dir: &Path) -> bool {
-    dir.join("internal/search/SEARCH_GENERATION").is_file()
 }
 
 fn prune_index_only_namespaces(
@@ -292,9 +242,6 @@ fn check_folder(
                     name,
                     mmu_core::singularize_name(&name)
                 ));
-            }
-            if !path.join("INDEX").is_file() {
-                violations.push(format!("missing INDEX in {}", path.display()));
             }
             check_folder(&path, false, violations, records);
         } else if file_type.is_file() && name != "INDEX" {

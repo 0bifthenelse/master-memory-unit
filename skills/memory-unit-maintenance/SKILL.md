@@ -59,20 +59,22 @@ Choose the first one that is enough:
 3. **New tool.** One file per subject:
    - `crates/<server>/src/<subject>.rs` with `tool_<name>(&mut self, args: &Value) -> Result<Value, String>`.
    - Its description in `tool_defs.rs`, one line in the dispatch of `main.rs`.
-   - Reads use `SearchCache::fresh`. Writes use `edit_record` or `create_record`, then `after_mutation`. Nothing else touches files.
+   - Reads use `SearchCache::fresh`. Writes use `edit_record` or `create_record`. Nothing else touches files.
    - A row in `text_layouts.rs`. Without it, the tool answers in JSON everywhere.
    - Errors start with a fixed word: `INVALID_SINCE: use YYYY-MM-DD or RFC 3339`.
    - A case in `scripts/check_servers.py`, a line in `docs/mcp-guide.md`, and in the usage skill when agents should call it.
 4. **New server.** A crate that calls `mmu_core::rpc::serve_stdio`.
 
 ## Rules that protect data
-- Servers of different versions run at the same time. Record files, `INDEX`, `SEARCH_INDEX`, `SEARCH_CHANGE`, lock files and Redis keys change only with a migration, a higher minor version and the owner's approval.
+- Servers of different versions run at the same time. Record files, `SEARCH_INDEX`, `SEARCH_CHANGE`, lock files and Redis keys change only with a migration, a higher minor version and the owner's approval.
 - Clients parse the answers. Remove a field only after a search in the known clients, and with a higher minor version.
 - A write goes: dirty token, record, generation, entry in `SEARCH_CHANGE`, token removed. Files are replaced by rename, never edited in place.
 - `internal/search/SEARCH_CHANGE` grows by appending. One entry moves the index by one generation. A missing or damaged entry makes the next search read all records, so a doubt is always a gap, never a guess.
+- When two writers overlap, a change is logged only if its writer holds the lock of each visible path it changes (`held`), for less than 150 s. Pass `None` without that lock.
+- Versions before 0.4 wrote an `INDEX` file in each folder. They can still exist: every walk skips that name, and `memory_reindex` deletes them. After a rollback to such a version, run its `memory_reindex`.
 - Never read records or wait for tokens while you hold the generation lock.
 - Locks and tokens hold the `OWNER` line of their process. `internal/RECOVERY` lets one process at a time remove a dead lock. It is never deleted.
-- Derived files (`INDEX`, `SEARCH_CHANGE`) have no fsync: they can be built again. Records, the generation and the journal have it.
+- Derived files (`SEARCH_INDEX`, `SEARCH_CHANGE`) have no fsync: they can be built again. Records, the generation and the journal have it.
 - A message mark never goes down, and message readers list keys with `KEYS`, not `SCAN`: a scan can miss a message that the mark then hides.
 - Each path passes `confine_to_root`. `unit`, `internal` and `trash` are reserved.
 - Record text never appears in logs or outside the memory root.
@@ -97,8 +99,9 @@ Choose the first one that is enough:
 1. `cargo clippy --workspace --all-targets -- -D warnings`, then the tests of the changed crate.
 2. Version: root `Cargo.toml` only. Patch for a fix or tool, minor for a format, a removed tool or a removed answer field. `Cargo.lock` changes with it.
 3. Static build for every distribution: `rustup target add x86_64-unknown-linux-musl`, `cargo build --release --locked --target x86_64-unknown-linux-musl`.
-4. `python3 scripts/check_servers.py --bin target/x86_64-unknown-linux-musl/release`: real programs, empty store, private Redis. `--baseline` takes a folder with older programs: copy `master-memory-unit` and `master-memory-unit-imc` of the last release into it before you build.
-5. `scripts/package.sh` writes `dist/*.tar.gz` for machines without Rust. Unpack, `./install.sh`. `--rollback` goes back one version.
+4. On a network folder each file costs a round trip (26 ms on sshfs): read many files with `map_parallel`, and compare with `--records 200 --memory-in <network folder>`.
+5. `python3 scripts/check_servers.py --bin target/x86_64-unknown-linux-musl/release`: real programs, empty store, private Redis. `--baseline` takes a folder with older programs: copy `master-memory-unit` and `master-memory-unit-imc` of the last release into it before you build.
+6. `scripts/package.sh` writes `dist/*.tar.gz` for machines without Rust. Unpack, `./install.sh`. `--rollback` goes back one version.
 
 ## Git: one milestone, one commit, one push
 A milestone is one finished subject that builds, passes its checks and can be reverted alone.

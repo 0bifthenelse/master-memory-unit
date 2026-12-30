@@ -114,7 +114,6 @@ fn list_returns_direct_entries() {
 fn stats_reflects_stored_records() {
     let (store, dir) = temp_store();
     seed(&store, "a/RECORD", &[], "S", "TWELVE CHARS");
-    update_indexes(&store, &[Path::new("a/RECORD")]).unwrap();
 
     let response = execute_command(&PromptCommand::Stats, &store);
     match response {

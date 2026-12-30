@@ -149,7 +149,8 @@ fn group_model_kernel_values_reference_behavior() {
     app.refresh_tree();
 
     // Expand kernel in the tree
-    app.tree.reveal_path(&app.store, "kernel");
+    let (index, _, _) = app.search.fresh(&app.store, &app.policy).unwrap();
+    app.tree.reveal_path(index, "kernel");
     assert!(app
         .tree
         .entries

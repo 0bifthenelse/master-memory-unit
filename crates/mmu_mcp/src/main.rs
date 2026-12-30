@@ -108,8 +108,7 @@ impl McpHandler {
 
         let result = match name {
             "memory_initialize" => self.tool_memory_initialize(),
-            "memory_list" => self.tool_memory_list(args),
-            "memory_get_index" => self.tool_memory_get_index(args),
+            "memory_list" | "memory_get_index" => self.tool_memory_list(args),
             "memory_search" => self.tool_memory_search(args),
             "memory_context_pack" => self.tool_memory_context_pack(args),
             "memory_read" => self.tool_memory_read(args),

@@ -26,13 +26,18 @@ fn seed(store: &MemoryStore, rel: &str, summary: &str, content: &str) {
     store.write_record_atomic(Path::new(rel), &record).unwrap();
 }
 
+fn index_of(store: &MemoryStore) -> SearchIndex {
+    let policy = mmu_core::PathPolicy::new(store.root());
+    SearchIndex::build_from_store_with_policy(store, &policy).unwrap()
+}
+
 #[test]
 fn open_lists_direct_root_children_only() {
     let (store, dir) = temp_store();
     seed(&store, "blockchain/security/audit/REENTRANCY", "S", "C");
     seed(&store, "a/RECORD", "S2", "C2");
 
-    let state = TuiState::open(&store);
+    let state = TuiState::open(&index_of(&store));
     let names: Vec<&str> = state.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["a", "blockchain"]);
     assert!(state.entries.iter().all(|e| e.depth == 0));
@@ -45,7 +50,7 @@ fn visible_equals_entries_when_no_filter() {
     seed(&store, "a/ONE", "S", "C");
     seed(&store, "b/TWO", "S", "C");
 
-    let state = TuiState::open(&store);
+    let state = TuiState::open(&index_of(&store));
     assert_eq!(state.visible.len(), state.entries.len());
     assert_eq!(state.display.len(), state.entries.len());
     std::fs::remove_dir_all(&dir).ok();
@@ -57,7 +62,7 @@ fn navigate_through_visible_matches_entries_by_default() {
     seed(&store, "a/ONE", "S", "C");
     seed(&store, "b/TWO", "S", "C");
 
-    let mut state = TuiState::open(&store);
+    let mut state = TuiState::open(&index_of(&store));
     assert_eq!(state.visible.len(), 2);
     assert_eq!(state.selected, 0);
     state.move_down();
@@ -78,10 +83,10 @@ fn expanded_paths_returns_collapsed_dirs() {
     seed(&store, "a/ONE", "S", "C");
     seed(&store, "a/b/TWO", "S", "C");
 
-    let mut state = TuiState::open(&store);
+    let mut state = TuiState::open(&index_of(&store));
     assert!(state.expanded_paths().is_empty());
 
-    state.toggle_expand(&store);
+    state.toggle_expand(&index_of(&store));
     let paths = state.expanded_paths();
     assert!(paths.contains("a"));
     std::fs::remove_dir_all(&dir).ok();
@@ -92,11 +97,11 @@ fn reveal_path_expands_ancestors() {
     let (store, dir) = temp_store();
     seed(&store, "alpha/beta/gamma/REC", "S", "C");
 
-    let mut state = TuiState::open(&store);
+    let mut state = TuiState::open(&index_of(&store));
     assert_eq!(state.entries.len(), 1);
     assert_eq!(state.entries[0].name, "alpha");
 
-    state.reveal_path(&store, "alpha/beta/gamma/REC");
+    state.reveal_path(&index_of(&store), "alpha/beta/gamma/REC");
     // alpha, beta, gamma, REC should all be visible
     assert!(state.entries.iter().any(|e| e.path == "alpha"));
     assert!(state.entries.iter().any(|e| e.path == "alpha/beta"));
@@ -113,11 +118,11 @@ fn reopen_preserves_expansion() {
     let (store, dir) = temp_store();
     seed(&store, "alpha/beta/REC", "S", "C");
 
-    let mut state = TuiState::open(&store);
-    state.reveal_path(&store, "alpha/beta/REC");
+    let mut state = TuiState::open(&index_of(&store));
+    state.reveal_path(&index_of(&store), "alpha/beta/REC");
     let expanded = state.expanded_paths();
 
-    let reopened = TuiState::reopen(&store, &expanded, None);
+    let reopened = TuiState::reopen(&index_of(&store), &expanded, None);
     assert!(reopened
         .entries
         .iter()
@@ -132,18 +137,18 @@ fn toggle_expand_inserts_children_then_collapse_removes_them() {
     seed(&store, "blockchain/security/REENTRANCY", "S", "C");
     seed(&store, "blockchain/perf/GAS", "S", "C");
 
-    let mut state = TuiState::open(&store);
+    let mut state = TuiState::open(&index_of(&store));
     assert_eq!(state.entries.len(), 1);
     assert_eq!(state.entries[0].name, "blockchain");
 
-    state.toggle_expand(&store);
+    state.toggle_expand(&index_of(&store));
     assert_eq!(state.entries.len(), 3);
     assert!(state.entries[0].expanded);
     assert_eq!(state.entries[1].name, "perf");
     assert_eq!(state.entries[1].depth, 1);
     assert_eq!(state.entries[2].name, "security");
 
-    state.toggle_expand(&store);
+    state.toggle_expand(&index_of(&store));
     assert_eq!(state.entries.len(), 1);
     assert!(!state.entries[0].expanded);
     std::fs::remove_dir_all(&dir).ok();
@@ -161,7 +166,7 @@ fn reopen_discovers_nested_records_via_filter() {
 
     // Reopen with a filter matching the leaf record
     let empty = BTreeSet::new();
-    let state = TuiState::reopen(&store, &empty, Some("eye_symmetry"));
+    let state = TuiState::reopen(&index_of(&store), &empty, Some("eye_symmetry"));
 
     // The record should be selectable via the filter
     assert!(
@@ -181,7 +186,7 @@ fn reopen_discovers_nested_records_via_filter() {
     );
 
     // Clear the filter: should return to collapsed root-only view
-    let state2 = TuiState::reopen(&store, &empty, None);
+    let state2 = TuiState::reopen(&index_of(&store), &empty, None);
     let names: Vec<&str> = state2.entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(names, vec!["cli"]);
     assert!(
@@ -198,8 +203,8 @@ fn delete_selected_trashes_and_removes() {
     seed(&store, "a/ONE", "S", "C");
     seed(&store, "a/TWO", "S", "C");
 
-    let mut state = TuiState::open(&store);
-    state.toggle_expand(&store);
+    let mut state = TuiState::open(&index_of(&store));
+    state.toggle_expand(&index_of(&store));
     state.move_down();
 
     let removed = state.delete_selected(&store);

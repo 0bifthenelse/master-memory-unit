@@ -1,8 +1,8 @@
 use crate::persistent::MemoryStore;
 use crate::record::now_rfc3339;
-use std::fs::OpenOptions;
+use std::fs::{DirBuilder, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
 pub const JOURNAL_FILE_NAME: &str = "JOURNAL";
 
@@ -49,17 +49,24 @@ impl JournalEntry {
 /// POSIX filesystems.
 pub fn append_journal_entry(store: &MemoryStore, entry: &JournalEntry) -> std::io::Result<()> {
     let journal_dir = store.root().join("internal").join("journal");
-    std::fs::create_dir_all(&journal_dir)?;
-    let _ = std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o700));
-    let journal_path = journal_dir.join(JOURNAL_FILE_NAME);
-
-    let timestamp = now_rfc3339();
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&journal_path)?;
-    let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
-    file.write_all(entry.serialize(&timestamp).as_bytes())?;
+    let open = || {
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(journal_dir.join(JOURNAL_FILE_NAME))
+    };
+    let mut file = match open() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&journal_dir)?;
+            open()?
+        }
+        opened => opened?,
+    };
+    file.write_all(entry.serialize(&now_rfc3339()).as_bytes())?;
     file.sync_all()?;
     Ok(())
 }

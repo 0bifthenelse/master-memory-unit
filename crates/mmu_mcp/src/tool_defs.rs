@@ -37,7 +37,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_get_index",
-                "description": "Reads the stored INDEX of a namespace.",
+                "description": "Same as memory_list.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -195,7 +195,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_prune_empty",
-                "description": "Removes empty namespaces and rebuilds all indexes. Needs confirm=true.",
+                "description": "Removes empty namespaces and rebuilds the search index. Needs confirm=true.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -234,7 +234,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_reindex",
-                "description": "Rebuilds all INDEX files and the search index.",
+                "description": "Rebuilds the search index from the record files.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

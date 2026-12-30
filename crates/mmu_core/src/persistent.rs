@@ -8,7 +8,7 @@ mod files;
 mod generation;
 mod snapshots;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 mod trash;
 
 use self::change_log::Change;
@@ -76,8 +76,9 @@ pub enum StoreError {
     InvalidEdit(String),
 }
 
-/// Minimum age of LAST_READ before a read rewrites the read receipt.
-const READ_TOUCH_INTERVAL_SECONDS: i64 = 3600;
+/// Minimum age of LAST_READ before a read rewrites the read receipt. A receipt costs a lock, a second
+/// read and a rewrite, so one per day is enough.
+const READ_TOUCH_INTERVAL_SECONDS: i64 = 24 * 3600;
 
 /// Task conversion/update request: (type, status, date). An empty type keeps
 /// the record's current type.
@@ -150,12 +151,22 @@ fn read_parsed(full: &Path) -> Option<MemoryRecord> {
 
 pub const TRASH_NAMESPACE: &str = "trash";
 
+/// The text of a record file. A missing file, or a folder in its place, is `StoreError::NotFound`.
+fn read_record_text(full: &Path, relative: &str) -> Result<String, StoreError> {
+    fs::read_to_string(full).map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory | io::ErrorKind::IsADirectory => {
+            StoreError::NotFound(relative.to_string())
+        }
+        _ => StoreError::Io(error),
+    })
+}
+
 fn parse_read_record(
     full: &Path,
     relative: &str,
     expected_revision: Option<u32>,
 ) -> Result<MemoryRecord, StoreError> {
-    let raw = fs::read_to_string(full)?;
+    let raw = read_record_text(full, relative)?;
     let record = MemoryRecord::parse(&raw)?;
     if let Some(expected) = expected_revision {
         if record.revision != expected {
@@ -289,10 +300,7 @@ impl MemoryStore {
 
     pub fn read_record(&self, rel: &Path) -> Result<MemoryRecord, StoreError> {
         let full = self.record_path_for_read(rel)?;
-        if !full.is_file() {
-            return Err(StoreError::NotFound(rel.display().to_string()));
-        }
-        let raw = fs::read_to_string(&full)?;
+        let raw = read_record_text(&full, &rel.to_string_lossy())?;
         Ok(MemoryRecord::parse(&raw)?)
     }
 
@@ -301,7 +309,7 @@ impl MemoryStore {
     ///
     /// The record is read and parsed without a lock: replacement by rename
     /// always yields one whole version. Only when `LAST_READ` is absent or
-    /// older than one hour does the call take the per-record lock, read again
+    /// older than one day does the call take the per-record lock, read again
     /// under it, and rewrite the record through the metadata-checked atomic
     /// replacement used by normal writes. When another writer holds the lock,
     /// the unlocked read is returned unchanged. The read receipt does not
@@ -317,9 +325,6 @@ impl MemoryStore {
     ) -> Result<MemoryRecord, StoreError> {
         let relative = rel.to_string_lossy().to_string();
         let full = self.record_path_for_read(rel)?;
-        if !full.is_file() {
-            return Err(StoreError::NotFound(relative));
-        }
         let record = parse_read_record(&full, &relative, expected_revision)?;
         if read_within_interval(&record) {
             return Ok(record);

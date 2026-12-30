@@ -6,12 +6,10 @@ use crate::tui::topology::Side;
 use crate::tui_state::TuiState;
 use crate::watcher::{MemoryWatcher, WatcherReducer};
 use mmu_core::activity_bus::ActivitySubscriber;
-use mmu_core::index::aggregate_index;
 use mmu_core::path_policy::PathPolicy;
 use mmu_core::persistent::MemoryStore;
-use mmu_core::{ActivityEvent, ActivityEventType};
+use mmu_core::{ActivityEvent, ActivityEventType, SearchCache, SearchIndex};
 use std::collections::BTreeMap;
-use std::path::Path;
 use std::time::Instant;
 
 /// Configuration for the brain TUI.
@@ -43,6 +41,8 @@ pub struct TuiApp {
     pub tree: TuiState,
     /// Memory store
     pub store: MemoryStore,
+    /// Search index that the tree and the totals come from
+    pub search: SearchCache,
     /// Path policy for exclusion checks
     pub policy: PathPolicy,
     /// Recent activity tracker
@@ -89,13 +89,18 @@ pub struct TuiApp {
 impl TuiApp {
     /// Create a new TUI application state.
     pub fn new(store: MemoryStore, policy: PathPolicy, config: TuiConfig) -> Self {
-        let tree = TuiState::open(&store);
-        let (total_memories, total_bytes) = read_totals(&store);
+        let mut search = SearchCache::default();
+        let (tree, (total_memories, total_bytes), notification) =
+            match search.fresh(&store, &policy) {
+                Ok((index, _, _)) => (TuiState::open(index), read_totals(index), None),
+                Err(error) => (TuiState::default(), (0, 0), Some(error)),
+            };
         let visible_count = tree.entries.len();
 
         TuiApp {
             tree,
             store,
+            search,
             policy,
             activity: RecentActivityTracker::with_config(ActivityConfig {
                 blink_interval_ms: config.blink_interval_ms,
@@ -112,7 +117,7 @@ impl TuiApp {
             show_detail: true,
             show_help: false,
             zoom_level: 1,
-            notification: None,
+            notification,
             notification_time: Instant::now(),
             total_memories,
             total_bytes,
@@ -250,7 +255,7 @@ impl TuiApp {
                 self.watcher_reducer.push(event);
             }
         }
-        let (mut reduced, topology_dirty) = self.watcher_reducer.drain_reduced();
+        let (mut reduced, mut topology_dirty) = self.watcher_reducer.drain_reduced();
         for event in &mut reduced {
             // Convert absolute watcher paths to relative for tracker/animator
             let abs = std::path::Path::new(&event.path);
@@ -262,6 +267,10 @@ impl TuiApp {
                 event.namespace = rel_ns.to_string_lossy().to_string();
             }
         }
+        // The root itself: some record changed. There is no path to blink, only a tree to refresh.
+        let is_path_known = |event: &ActivityEvent| !event.path.is_empty();
+        topology_dirty |= !reduced.iter().all(is_path_known);
+        reduced.retain(is_path_known);
         if !reduced.is_empty() || topology_dirty {
             self.ingest_activity_batch(reduced, ActivitySource::Filesystem, topology_dirty);
             true
@@ -292,11 +301,16 @@ impl TuiApp {
     }
 
     /// Refresh the tree from the store, preserving expansion and selection.
+    /// Without a search index the present tree stays.
     pub fn refresh_tree(&mut self) {
+        let index = match self.search.fresh(&self.store, &self.policy) {
+            Ok((index, _, _)) => index,
+            Err(error) => return self.set_notification(error),
+        };
         let expanded = self.tree.expanded_paths();
         let sel = self.tree.selected_path_str().map(|s| s.to_string());
         let filter = self.config.filter.as_deref();
-        self.tree = TuiState::reopen(&self.store, &expanded, filter);
+        self.tree = TuiState::reopen(index, &expanded, filter);
         // Restore selection by path
         if let Some(ref path) = sel {
             if let Some(idx) = self.tree.entries.iter().position(|e| e.path == *path) {
@@ -305,9 +319,7 @@ impl TuiApp {
             }
         }
         self.visible_count = self.tree.visible.len();
-        let (total_memories, total_bytes) = read_totals(&self.store);
-        self.total_memories = total_memories;
-        self.total_bytes = total_bytes;
+        (self.total_memories, self.total_bytes) = read_totals(index);
     }
 
     /// Apply a filter to the tree entries.
@@ -320,18 +332,31 @@ impl TuiApp {
         };
         self.config.filter = filter_opt.clone();
 
+        let index = match self.search.fresh(&self.store, &self.policy) {
+            Ok((index, _, _)) => index,
+            Err(error) => return self.set_notification(error),
+        };
         let expanded = self.tree.expanded_paths();
-        self.tree = TuiState::reopen(&self.store, &expanded, filter_opt.as_deref());
+        self.tree = TuiState::reopen(index, &expanded, filter_opt.as_deref());
         self.visible_count = self.tree.visible.len();
+    }
+
+    /// Opens or closes the selected folder.
+    pub fn toggle_expand(&mut self) {
+        match self.search.fresh(&self.store, &self.policy) {
+            Ok((index, _, _)) => {
+                self.tree.toggle_expand(index);
+                self.visible_count = self.tree.entries.len();
+            }
+            Err(error) => self.set_notification(error),
+        }
     }
 }
 
-/// Read total indexed records and content bytes from the root index.
-pub(crate) fn read_totals(store: &MemoryStore) -> (u64, u64) {
-    match aggregate_index(store, Path::new("")) {
-        Ok(index) => (index.recursive_memory_count, index.recursive_bytes),
-        Err(_) => (0, 0),
-    }
+/// Number of records and the bytes of their texts.
+fn read_totals(index: &SearchIndex) -> (u64, u64) {
+    let bytes = index.records().map(|meta| meta.content_bytes).sum();
+    (index.len() as u64, bytes)
 }
 
 pub(crate) mod graph;

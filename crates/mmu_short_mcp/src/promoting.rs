@@ -1,6 +1,5 @@
 use mmu_core::{
-    normalize_record_input, normalize_tags, resolve_input_path, short_key, update_indexes,
-    MemoryRecord, StoreError,
+    normalize_record_input, normalize_tags, resolve_input_path, short_key, MemoryRecord, StoreError,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -49,7 +48,6 @@ impl ShortMcpHandler {
                 }
                 other => other.to_string(),
             })?;
-        update_indexes(&self.store, &[rel]).map_err(|e| e.to_string())?;
 
         Ok(json!({
             "redis_key": redis_key,

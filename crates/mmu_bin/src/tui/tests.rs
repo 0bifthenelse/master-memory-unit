@@ -152,3 +152,26 @@ fn topology_dirty_batch_triggers_auto_refresh() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn a_change_of_the_root_refreshes_the_tree_without_an_activity() {
+    let (mut app, dir) = temp_app();
+    let record = MemoryRecord::new(
+        "cli/NOTE".to_string(),
+        "agent:test".to_string(),
+        "TEST".to_string(),
+        vec![],
+        "CONTENT".to_string(),
+    );
+    app.store
+        .create_record(Path::new("cli/NOTE"), &record)
+        .unwrap();
+    app.watcher_reducer = WatcherReducer::new(0);
+    let root = app.policy.memory_root().to_path_buf();
+    app.watcher_reducer
+        .push(crate::watcher::FsEvent::Modified(root));
+    assert!(app.drain_watcher_events());
+    assert_eq!((app.tree.entries.len(), app.total_memories), (1, 1));
+    assert!(app.activity.is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
