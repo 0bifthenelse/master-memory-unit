@@ -4,7 +4,7 @@ pub(super) fn tool_defs() -> Vec<Value> {
     vec![
         json!({
             "name": "imc_post",
-            "description": "Posts a message to the public IMC board, synced into STM namespace imc_board.",
+            "description": "Posts a message on the board.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -17,20 +17,19 @@ pub(super) fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "imc_board",
-            "description": "Reads the newest IMC board messages, optionally touching the caller's presence.",
+            "description": "Reads the newest board messages. With agent, also reports that agent as active.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "agent": {"type": "string"},
                     "limit": {"type": "integer", "default": 20},
                     "cursor": {"type": "integer", "default": 0}
-                },
-                "required": []
+                }
             }
         }),
         json!({
             "name": "imc_dm",
-            "description": "Sends a private direct message from one agent to another over IMC.",
+            "description": "Sends a private message to one agent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -43,7 +42,7 @@ pub(super) fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "imc_inbox",
-            "description": "Reads private direct messages addressed to exactly this agent.",
+            "description": "Reads the private messages for exactly this agent.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -55,7 +54,7 @@ pub(super) fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "imc_presence",
-            "description": "Heartbeats an agent's live presence status.",
+            "description": "Reports the status of an agent. Repeat every 15 to 30 seconds.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -67,7 +66,7 @@ pub(super) fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "imc_online",
-            "description": "Lists agents active within the last 60 seconds.",
+            "description": "Lists agents active in the last 60 seconds.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -75,7 +74,7 @@ pub(super) fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "imc_admin_feed",
-            "description": "Admin-only chain-of-thought style live feed merging board and DM summaries.",
+            "description": "Merges board and private messages by time. Only for agent:admin.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -89,7 +88,7 @@ pub(super) fn tool_defs() -> Vec<Value> {
         }),
         json!({
             "name": "imc_stats",
-            "description": "Reports IMC board, DM, presence, and online counts.",
+            "description": "Counts messages and agents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}

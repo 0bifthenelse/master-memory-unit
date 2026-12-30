@@ -56,9 +56,11 @@ Do not configure an idle timeout. The client keeps each server for the full sess
 
 ## Paths
 
-A path is relative to the memory root: `project/shop/DEPLOY`. Folders are lowercase, record names are uppercase and singular, and there is no extension. The server accepts any case and returns the stored path. When a name is wrong, the error contains `suggested_path`.
+A path is relative to the memory root: `project/shop/DEPLOY`. Folders are lowercase, record names are uppercase and singular, and there is no extension. The server accepts any case, and `-` for `_`. It returns the stored path. When a name is wrong, the error contains `suggested_path`.
 
 The first folder cannot be `unit`, `internal` or `trash`. A call with `unit` fails with `RESERVED_PATH`. A folder such as `unit_backup` is permitted.
+
+A folder below the memory root can be the root of a different store. A search skips the records of that store. To search them, start a server with that folder as `MMU_ROOT`.
 
 ## Tools for lasting memory
 
@@ -69,8 +71,8 @@ Arguments with `?` are optional.
 | `memory_initialize` | none | Returns the memory root and the features of the server |
 | `memory_list` | `namespace` | Lists the direct children of a folder |
 | `memory_get_index` | `namespace` | Reads the stored index of a folder |
-| `memory_search` | `query`, `tag_filter?`, `namespace_filter?`, `include_content?`, `max_results?` = 10, `cursor?` | Ranks records by path, summary, tags and text |
-| `memory_context_pack` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 2000, `max_results?` = 8 | Returns full records for a query, inside a token budget |
+| `memory_search` | `query`, `tag_filter?`, `namespace_filter?`, `include_content?`, `max_results?` = 10, `cursor?` | Finds records by words in path, summary, tags and text, and returns the matching lines |
+| `memory_context_pack` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 2000, `max_results?` = 8 | Returns the best records for a query, inside a token budget |
 | `memory_read` | `path`, `metadata_only?`, `summary_only?`, `max_bytes?`, `max_tokens?`, `cursor?`, `expected_revision?` | Reads one record |
 | `memory_write` | `path`, `summary`, `content`, `agent`, `tags?`, `type?`, `status?`, `date?` | Creates a record of 500 tokens at most |
 | `memory_update` | `path`, `expected_revision`, `content`, `agent`, `tags?`, `type?`, `status?`, `date?` | Replaces the text of a record |
@@ -91,6 +93,10 @@ Arguments with `?` are optional.
 | `memory_agenda` | `namespace_filter?`, `days?` = 14 | Lists open tasks that are overdue or due in the next days |
 | `memory_duplicates` | `namespace_filter?`, `threshold?` = 0.8, `max_results?` = 20 | Finds records that share most of their words |
 
+A search ignores case and accents. Singular, plural and the start of a word match. A rare word has more weight than a frequent word. An answer contains `next_cursor` and `truncated: true` only when more hits or more text exist.
+
+In a context pack, the first two records are complete when the budget permits it. The other records show only their matching lines. A chunk with missing lines contains `partial: true`. To get the full text, call `memory_read` with its path.
+
 A task is a record with `type: "task"`, `status` (`open`, `done` or `cancelled`) and `date` (`YYYY-MM-DD`). The server moves a closed task to the trash 7 days after its last change. It moves an open task 14 days after its date.
 
 For `memory_changes`, write `since` as `YYYY-MM-DD` or as a full RFC 3339 time. A date starts at midnight UTC. Deleted records are not in the list.
@@ -109,10 +115,6 @@ For `memory_changes`, write `since` as `YYYY-MM-DD` or as a full RFC 3339 time. 
 | `short_cleanup` | `namespace_pattern`, `keep_count` | Keeps the newest entries |
 | `short_promote` | `namespace`, `key`, `persistent_path`, `summary`, `tags?` | Copies an entry to the lasting memory |
 | `short_search` | `namespace`, `query`, `max_results?` = 10 | Searches the text of entries |
-| `short_context_build` | `query`, `tag_filter?`, `namespace_filter?`, `max_tokens?` = 500, `max_results?` = 10 | Builds a context pack and keeps it in Redis |
-| `short_context_get` | `cache_key` | Reads a stored context pack |
-| `short_context_put` | `cache_key`, `content`, `agent`, `ttl_seconds?` | Stores a context pack |
-| `short_invalidate` | `pattern` | Deletes entries that match a pattern |
 | `short_lock` | `resource`, `agent`, `ttl_seconds?` = 900, `note?` | Reserves a file or task for one agent |
 | `short_unlock` | `resource`, `agent` | Releases a reservation of the same agent |
 

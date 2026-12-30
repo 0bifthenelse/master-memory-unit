@@ -73,6 +73,39 @@ fn memory_read_uppercases_tags_without_mutating_storage() {
     std::fs::remove_dir_all(&dir).ok();
 }
 #[test]
+fn answers_leave_out_fields_without_news() {
+    let (mut handler, dir) = temp_handler();
+    call_payload(
+        &mut handler,
+        "memory_write",
+        json!({"path": "a/RECORD", "summary": "S", "content": "abcdefgh", "agent": "agent:test"}),
+    );
+    let mut read = |more: Value| {
+        let mut arguments = json!({"path": "a/RECORD"});
+        for (key, value) in more.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        call_payload(&mut handler, "memory_read", arguments)
+    };
+
+    let full = read(json!({}));
+    assert_eq!(full["content"], "abcdefgh");
+    for absent in ["truncated", "next_cursor", "content_sha256"] {
+        assert!(full.get(absent).is_none(), "{absent}");
+    }
+
+    let first = read(json!({"max_tokens": 1}));
+    assert_eq!(first["content"], "abcd");
+    assert_eq!(first["truncated"], true);
+    let rest = read(json!({"cursor": first["next_cursor"]}));
+    assert_eq!(rest["content"], "efgh");
+    assert!(rest.get("truncated").is_none());
+
+    let metadata = read(json!({"metadata_only": true}));
+    assert_eq!(metadata["content_sha256"].as_str().unwrap().len(), 64);
+    std::fs::remove_dir_all(&dir).ok();
+}
+#[test]
 fn only_content_read_persists_last_read_without_revision_bump() {
     let (mut handler, dir) = temp_handler();
     let path = "a/RECORD";
@@ -99,12 +132,6 @@ fn only_content_read_persists_last_read_without_revision_bump() {
         });
         let result = handler.handle_request("tools/call", &read_call).unwrap();
         assert_eq!(result["isError"], false);
-        let text = result["content"][0]["text"].as_str().unwrap();
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert!(parsed["last_read"].is_null());
-        assert_eq!(parsed["last_read_by"], "NONE");
-        assert_eq!(parsed["revision"], 1);
-
         let stored = handler.store.read_record(Path::new(path)).unwrap();
         assert!(stored.last_read.is_none());
         assert_eq!(stored.revision, 1);
@@ -113,11 +140,6 @@ fn only_content_read_persists_last_read_without_revision_bump() {
     let content_call = json!({"name": "memory_read", "arguments": {"path": path}});
     let result = handler.handle_request("tools/call", &content_call).unwrap();
     assert_eq!(result["isError"], false);
-    let text = result["content"][0]["text"].as_str().unwrap();
-    let parsed: Value = serde_json::from_str(text).unwrap();
-    assert!(parsed["last_read"].is_string());
-    assert_eq!(parsed["last_read_by"], "agent:mcp");
-    assert_eq!(parsed["revision"], 1);
 
     let stored = handler.store.read_record(Path::new(path)).unwrap();
     assert!(stored.last_read.is_some());

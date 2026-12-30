@@ -1,11 +1,9 @@
 use super::*;
-use mmu_core::MemoryRecord;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-mod context_packs;
 mod entries;
 mod locking;
 mod promoting;

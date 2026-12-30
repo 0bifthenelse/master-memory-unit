@@ -23,6 +23,15 @@ fn task_records_require_fields_and_expire() {
     write_task_with_last_write(&handler, "todo/CLOSED_NEW", "done", "2026-11-01", 2);
     write_task_with_last_write(&handler, "todo/OPEN_LATE", "open", &days_ago_date(15), 0);
     write_task_with_last_write(&handler, "todo/OPEN_SOON", "open", &days_ago_date(10), 0);
+    // An ordinary folder named `internal` does not protect its neighbours.
+    write_task_with_last_write(
+        &handler,
+        "project/internal/NOTE",
+        "open",
+        &days_ago_date(0),
+        0,
+    );
+    write_task_with_last_write(&handler, "project/shop/OLD", "done", "2026-11-01", 8);
 
     let preview = call_payload(
         &mut handler,
@@ -43,6 +52,7 @@ fn task_records_require_fields_and_expire() {
     assert_eq!(
         expired,
         vec![
+            ("project/shop/OLD".to_string(), "closed_expired".to_string()),
             ("todo/CLOSED_OLD".to_string(), "closed_expired".to_string()),
             ("todo/OPEN_LATE".to_string(), "overdue_expired".to_string()),
         ]
@@ -51,7 +61,7 @@ fn task_records_require_fields_and_expire() {
     assert!(dir.join("todo/CLOSED_OLD").exists());
 
     let run = call_payload(&mut handler, "memory_task_cleanup", json!({}));
-    assert_eq!(run["trashed"], 2);
+    assert_eq!(run["trashed"], 3);
     assert!(!dir.join("todo/CLOSED_OLD").exists());
     assert!(dir.join("trash/todo/CLOSED_OLD").exists());
     assert!(dir.join("todo/OPEN_SOON").exists());

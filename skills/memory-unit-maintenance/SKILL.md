@@ -62,6 +62,7 @@ Choose the first one that is enough:
 
 ## Rules that protect data
 - Servers of different versions run at the same time. Record files, `INDEX`, `SEARCH_INDEX`, lock files and Redis keys change only with a migration, a higher minor version and the owner's approval.
+- Clients parse the answers. Remove a field only after a search in the known clients, and with a higher minor version.
 - A write goes: dirty token, record, generation, token removed. Files are replaced by rename, never edited in place.
 - Each path passes `confine_to_root`. `unit`, `internal` and `trash` are reserved.
 - Record text never appears in logs or outside the memory root.
@@ -84,7 +85,7 @@ Choose the first one that is enough:
 
 ## Check and release
 1. `cargo clippy --workspace --all-targets -- -D warnings`, then the tests of the changed crate.
-2. Version: root `Cargo.toml` only. Patch for a fix or tool, minor for a format. `Cargo.lock` changes with it.
+2. Version: root `Cargo.toml` only. Patch for a fix or tool, minor for a format, a removed tool or a removed answer field. `Cargo.lock` changes with it.
 3. Static build for every distribution: `rustup target add x86_64-unknown-linux-musl`, `cargo build --release --locked --target x86_64-unknown-linux-musl`.
 4. `python3 scripts/check_servers.py --bin target/x86_64-unknown-linux-musl/release`: real programs, empty store, private Redis.
 5. `scripts/package.sh` writes `dist/*.tar.gz` for machines without Rust. Unpack, `./install.sh`. `--rollback` goes back one version.
@@ -116,17 +117,20 @@ Subject: type (`feat`, `fix`, `perf`, `refactor`, `docs`, `chore`), imperative, 
 5. Name the best next backlog item in one sentence. Do not start it unasked.
 
 ## Numbers
-From `check_servers.py` with 550 records, median of 3 runs, static build, 2 cores of an Intel Xeon (Skylake):
+From `check_servers.py` with 550 records, median of 3 runs, static build, 2 cores of an Intel Xeon (Skylake). Copy the programs to a local disk first: from a network folder the first search takes twice as long, and a comparison with `--baseline` misleads.
 
-| Date | Version | Peak memory | First search | Warm search |
-|---|---|---:|---:|---:|
-| 2026-12-30 | 0.1.1 | 5.6 MB | 105 ms | 0.6 ms |
-| 2026-12-30 | before 0.1.1 | 17.7 MB | 275 ms | 0.9 ms |
+| Date | Version | Peak memory | First search | Warm search | Context pack |
+|---|---|---:|---:|---:|---:|
+| 2026-12-30 | 0.2.0 | 5.6 MB | 53 ms | 0.4 ms | 5436 bytes |
+| 2026-12-30 | 0.1.1 | 5.7 MB | 66 ms | 0.5 ms | 9653 bytes |
+| 2026-12-30 | before 0.1.1, earlier run | 17.7 MB | 275 ms | 0.9 ms | |
+
+Tool descriptions of 0.2.0: 7257, 3034 and 1827 bytes (lasting, short, IMC).
 
 ## Backlog
 - Journal: no size limit, and `memory_history` reads the whole file.
 - Snapshot: written completely for each change. Try an appended change log.
 - A killed writer blocks searches for up to 5 minutes. Store the process id in locks and tokens.
 - `short_get` rewrites the whole entry to store the access time.
-- `short_context_*`: no known user. Ask before removal.
+- `memory_reindex` skips `project/internal`: `maintenance.rs` takes every folder with a child `internal` for a store.
 - Prebuilt archives for aarch64.

@@ -281,9 +281,10 @@ pub fn confine_to_root(root_canon: &Path, candidate: &Path) -> Result<PathBuf, P
     Ok(full)
 }
 
-/// Lowercases directory components and uppercases the final component when
-/// it names a record. Only ASCII case changes.
+/// Lowercases directory components, uppercases the final component when it
+/// names a record, and writes `_` for `-`. Only ASCII case changes.
 pub fn canonical_case(raw: &str, final_is_file: bool) -> String {
+    let raw = raw.replace('-', "_");
     let parts: Vec<&str> = raw.split('/').collect();
     let last = parts.len().saturating_sub(1);
     parts
@@ -355,7 +356,7 @@ pub fn suggest_memory_path(raw: &str, final_is_file: bool) -> Option<String> {
     Some(text)
 }
 
-/// Fixes ASCII case, then validates. Errors carry a suggested valid path.
+/// Fixes ASCII case and `-`, then validates. Errors carry a suggested valid path.
 pub fn resolve_input_path(raw: &str, final_is_file: bool) -> Result<String, String> {
     if raw.is_empty() && !final_is_file {
         return Ok(String::new());
@@ -396,6 +397,10 @@ mod tests {
         );
         assert_eq!(suggest_memory_path("unit/X", true), None);
         assert_eq!(resolve_input_path("", false), Ok(String::new()));
+        assert_eq!(
+            resolve_input_path("project/Master-Core-Control-Unit", false),
+            Ok("project/master_core_control_unit".to_string())
+        );
     }
 
     #[test]

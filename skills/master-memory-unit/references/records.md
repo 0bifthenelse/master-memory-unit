@@ -2,7 +2,7 @@
 
 ## Paths
 - Relative, no `.` or `..`. `unit`, `internal` and `trash` are reserved.
-- The server stores lowercase folders and an uppercase record name, and answers with the final path. Hyphens and spaces in the record name become `_`.
+- The server stores lowercase folders and an uppercase record name, and answers with the final path. `-` in a name becomes `_`.
 - Names are singular and have no extension: `NOTE_3`, not `NOTES_3.md`.
 - `INVALID_PATH ... suggested_path=X`: send once more with `X`.
 - Summary, content and tags keep their case. Long dashes become `-`. A tag filter ignores case.

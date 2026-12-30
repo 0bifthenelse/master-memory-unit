@@ -50,8 +50,9 @@ fn builds_and_ranks_by_token_frequency() {
     let index = index_of(&store);
     let results = index.search_ranked("reentrancy", None, None, 10, 0);
     assert_eq!(results.hits.len(), 1);
-    assert_eq!(results.hits[0].path, "blockchain/security/audit/REENTRANCY");
-    assert!(results.hits[0].score >= 2);
+    let hit = &results.hits[0];
+    assert_eq!(hit.meta.path, "blockchain/security/audit/REENTRANCY");
+    assert!(hit.score > 0.0);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -64,7 +65,7 @@ fn tag_filter_narrows_results() {
     let index = index_of(&store);
     let results = index.search_ranked("shared", Some("Alpha"), None, 10, 0);
     assert_eq!(results.hits.len(), 1);
-    assert_eq!(results.hits[0].path, "a/ONE");
+    assert_eq!(results.hits[0].meta.path, "a/ONE");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -106,19 +107,18 @@ fn path_names_match_and_namespace_filter_scopes() {
     );
     let mut index = index_of(&store);
     let results = index.search_ranked("equilibrium", None, None, 10, 0);
-    assert_eq!(results.hits[0].path, "project/equilibrium/ROUTE_NOTE");
+    assert_eq!(results.hits[0].meta.path, "project/equilibrium/ROUTE_NOTE");
     assert_eq!(results.hits.len(), 2);
     let scoped = index.search_ranked("equilibrium", None, Some("project/equilibrium"), 10, 0);
     assert_eq!(scoped.hits.len(), 1);
     let none = index.search_ranked("equilibrium", None, Some("project/equi"), 10, 0);
     assert!(none.hits.is_empty());
 
-    let long = format!("{} needle tail", "x ".repeat(300));
-    seed(&store, "a/LONG", &[], &long);
+    seed(&store, "a/LONG", &[], "needle tail");
     let record = store.read_record(Path::new("a/LONG")).unwrap();
     index.insert(PathMeta::from_record("a/LONG", &record));
-    let hit = &index.search_ranked("needle", None, None, 1, 0).hits[0];
-    assert!(hit.snippet.contains("needle"), "{}", hit.snippet);
+    let hits = index.search_ranked("needle", None, None, 1, 0).hits;
+    assert_eq!(hits[0].meta.path, "a/LONG");
 
     index.remove_path("a/LONG");
     assert!(index
@@ -131,14 +131,83 @@ fn path_names_match_and_namespace_filter_scopes() {
 }
 
 #[test]
-fn score_counts_occurrences_and_boosts() {
+fn a_rare_word_beats_a_repeated_common_word() {
     let (store, dir) = temp_store();
-    seed(&store, "a/NEEDLE", &["needle"], "needle Needle hay");
-    let hit = &index_of(&store)
-        .search_ranked("needle", None, None, 1, 0)
-        .hits[0];
-    // 2 in the text, 5 for the path, 3 for the summary (it repeats the path), 3 for the tag.
-    assert_eq!(hit.score, 13);
+    seed(&store, "a/ONE", &[], "common common common common deploy");
+    seed(&store, "a/TWO", &[], "a note about the narwhal deploy");
+    seed(&store, "a/THREE", &[], "common words");
+    seed(&store, "a/FOUR", &[], "common words again");
+    let index = index_of(&store);
+    let results = index.search_ranked("common narwhal", None, None, 10, 0);
+    assert_eq!(results.hits.len(), 4);
+    assert_eq!(results.hits[0].meta.path, "a/TWO");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn other_forms_of_a_word_match() {
+    let (store, dir) = temp_store();
+    let cases = [
+        ("a/ONE", "INVOICE", "invoices"),
+        ("a/TWO", "categories", "category"),
+        ("a/THREE", "NUM\u{c9}ROS", "numero"),
+        ("a/FOUR", "nume\u{301}rique", "num\u{e9}rique"),
+        ("a/FIVE", "configuration", "config"),
+    ];
+    for (path, content, _) in cases {
+        seed(&store, path, &[], content);
+    }
+    let index = index_of(&store);
+    for (path, _, query) in cases {
+        let hits = index.search_ranked(query, None, None, 10, 0).hits;
+        let paths: Vec<&str> = hits.iter().map(|hit| hit.meta.path.as_str()).collect();
+        assert_eq!(paths, [path], "{query}");
+    }
+    let too_short = index.search_ranked("cat", None, None, 10, 0);
+    assert!(too_short.hits.is_empty());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn matching_lines_stay_in_the_limit() {
+    let term = |text: &str, weight| QueryTerm {
+        text: text.to_string(),
+        weight,
+        is_prefix: false,
+    };
+    let terms = [term("alpha", 1.0), term("beta", 2.0)];
+    let content = "alpha first\nbeta second\nother words\nalpha beta third";
+    assert_eq!(
+        matching_lines(content, &terms, 30),
+        "beta second\nalpha beta third"
+    );
+
+    let needle = [term("needle", 1.0)];
+    let long = format!("{}needle{}", "x ".repeat(300), " y".repeat(200));
+    let cut = matching_lines(&long, &needle, 160);
+    assert!(cut.contains("needle") && cut.len() <= 160, "{cut}");
+    let accents = "\u{e9}".repeat(100);
+    let long = format!("{accents} needle {accents}");
+    for limit in 20..40 {
+        let cut = matching_lines(&long, &needle, limit);
+        assert!(cut.contains("needle") && cut.len() <= limit, "{limit}");
+    }
+
+    assert_eq!(matching_lines(content, &needle, 160), "alpha first");
+    assert_eq!(matching_lines(content, &needle, 5), "alpha");
+    assert_eq!(matching_lines("", &needle, 160), "");
+}
+
+#[test]
+fn records_of_a_nested_store_are_left_out() {
+    let (store, dir) = temp_store();
+    let nested = MemoryStore::open(dir.join("app")).unwrap();
+    seed(&nested, "project/x/NOTE", &[], "narwhal");
+    seed(&store, "a/ONE", &[], "own record");
+    let index = index_of(&store);
+    assert_eq!(index.len(), 1);
+    let results = index.search_ranked("narwhal", None, None, 10, 0);
+    assert!(results.hits.is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -153,7 +222,7 @@ fn a_replaced_record_leaves_no_old_terms_and_reuses_its_slot() {
     index.insert(changed);
     let paths = |query: &str| -> Vec<String> {
         let hits = index.search_ranked(query, None, None, 10, 0).hits;
-        hits.into_iter().map(|hit| hit.path).collect()
+        hits.into_iter().map(|hit| hit.meta.path.clone()).collect()
     };
     assert!(paths("first").is_empty());
     assert_eq!(paths("third"), ["a/ONE"]);

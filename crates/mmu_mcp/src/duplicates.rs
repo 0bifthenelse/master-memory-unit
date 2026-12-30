@@ -1,5 +1,5 @@
 //! `memory_duplicates`: pairs of records that share most of their words.
-use mmu_core::search::tokenize;
+use mmu_core::search::for_each_term;
 use serde_json::{json, Value};
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -47,13 +47,15 @@ impl crate::McpHandler {
                     "NAMESPACE_FILTER_REQUIRED: more than {MAX_RECORDS} records in scope"
                 ));
             }
-            let mut terms: Vec<u32> = tokenize(&meta.content)
-                .into_iter()
-                .map(|term| {
+            let mut terms: Vec<u32> = Vec::new();
+            for_each_term(&meta.content, |term, _| {
+                let number = numbers.get(term).copied().unwrap_or_else(|| {
                     let next = numbers.len() as u32;
-                    *numbers.entry(term).or_insert(next)
-                })
-                .collect();
+                    numbers.insert(term.to_string(), next);
+                    next
+                });
+                terms.push(number);
+            });
             terms.sort_unstable();
             terms.dedup();
             if !terms.is_empty() {

@@ -54,7 +54,7 @@ impl crate::McpHandler {
         Ok(index_summary(&index))
     }
 
-    pub(crate) fn tool_memory_read(&self, args: &Value) -> Result<Value, String> {
+    pub(crate) fn tool_memory_read(&mut self, args: &Value) -> Result<Value, String> {
         let path = arg_str(args, "path")?;
         self.check_not_reserved(&path)?;
         let metadata_only = args
@@ -95,36 +95,38 @@ impl crate::McpHandler {
             }
             record
         } else {
-            self.store
+            let record = self
+                .store
                 .read_record_with_touch(Path::new(&path), "agent:mcp", expected_revision)
-                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())?;
+            if let Some(timestamp) = &record.last_read {
+                let request = self.last_read.current_request();
+                self.last_read.complete(request, &record.path, timestamp);
+            }
+            record
         };
 
-        let mut base = json!({
+        let mut answer = json!({
             "path": record.path,
             "revision": record.revision,
             "summary": record.summary,
             "tags": record.tags.iter().map(|tag| tag.to_ascii_uppercase()).collect::<Vec<_>>(),
-            "content_sha256": record.content_sha256,
-            "content_bytes": record.content_bytes,
-            "token_estimate": record.token_estimate,
-            "last_read": record.last_read,
-            "last_read_by": record.last_read_by,
-            "last_write": record.last_write,
             "type": record.record_type,
+            "last_write": record.last_write,
+            "token_estimate": record.token_estimate,
         });
         if record.record_type == "TASK" {
-            base["status"] = json!(record.status);
-            base["date"] = json!(record.date);
+            answer["status"] = json!(record.status);
+            answer["date"] = json!(record.date);
         }
-
         if metadata_only {
-            return Ok(base);
+            answer["content_sha256"] = json!(record.content_sha256);
+            answer["content_bytes"] = json!(record.content_bytes);
+            answer["last_read"] = json!(record.last_read);
+            answer["last_read_by"] = json!(record.last_read_by);
         }
-        if summary_only {
-            let mut obj = base.as_object().cloned().unwrap_or_default();
-            obj.insert("mode".to_string(), json!("summary_only"));
-            return Ok(Value::Object(obj));
+        if metadata_only || summary_only {
+            return Ok(answer);
         }
 
         let mut start = cursor.min(record.content.len());
@@ -133,26 +135,20 @@ impl crate::McpHandler {
         }
         let mut end = record.content.len();
         if let Some(limit) = max_bytes {
-            end = (start + limit).min(end);
+            end = end.min(start.saturating_add(limit));
         }
         if let Some(limit) = max_tokens {
-            end = end.min((start + limit.saturating_mul(4)).min(record.content.len()));
+            end = end.min(start.saturating_add(limit.saturating_mul(4)));
         }
         while end > start && !record.content.is_char_boundary(end) {
             end -= 1;
         }
-        let content = record.content[start..end].to_string();
-        let truncated = end < record.content.len();
-
-        let mut obj = base.as_object().cloned().unwrap_or_default();
-        obj.insert("content".to_string(), json!(content));
-        obj.insert("cursor".to_string(), json!(start));
-        obj.insert(
-            "next_cursor".to_string(),
-            json!(if truncated { end } else { 0 }),
-        );
-        obj.insert("truncated".to_string(), json!(truncated));
-        Ok(Value::Object(obj))
+        answer["content"] = json!(record.content[start..end]);
+        if end < record.content.len() {
+            answer["next_cursor"] = json!(end);
+            answer["truncated"] = json!(true);
+        }
+        Ok(answer)
     }
 
     pub(crate) fn tool_memory_stats(&self, args: &Value) -> Result<Value, String> {

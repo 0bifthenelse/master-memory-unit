@@ -1,19 +1,35 @@
+//! Search index over all records: ranking, word forms, and the lines that match a query.
 pub mod cache;
+mod excerpt;
 mod snapshot;
+mod terms;
 #[cfg(test)]
 mod tests;
 mod walk;
+
+pub use excerpt::matching_lines;
+pub use terms::{for_each_term, unique_terms};
 
 use crate::path_policy::PathPolicy;
 use crate::persistent::{MemoryStore, StoreError};
 use crate::record::MemoryRecord;
 use std::collections::BTreeMap;
+use std::ops::Bound;
 
 pub const SEARCH_INDEX_FILE_NAME: &str = "SEARCH_INDEX";
-const SNIPPET_RADIUS: usize = 160;
 const PATH_BOOST: u32 = 5;
 const SUMMARY_BOOST: u32 = 3;
 const TAG_BOOST: u32 = 3;
+/// BM25: how fast more occurrences of one word stop to count. Low, because records are short.
+const K1: f32 = 0.8;
+/// BM25: how much a long record loses. Half, because records have 500 tokens at most.
+const B: f32 = 0.5;
+/// A word beginning is a weaker sign than the full word.
+const PREFIX_WEIGHT: f32 = 0.5;
+/// Shorter beginnings match unrelated words, such as `cat` and `category`.
+const MIN_PREFIX_BYTES: usize = 4;
+/// Limits the work for a beginning that many words share.
+const MAX_PREFIX_WORDS: usize = 20;
 
 /// Weight of one term in one record: occurrences in the text plus path, summary and tag boosts.
 #[derive(Debug)]
@@ -69,25 +85,14 @@ impl PathMeta {
         })
     }
 
-    /// Each distinct term of the record with its weight, sorted.
-    fn weighted_terms(&self) -> Vec<(String, u32)> {
-        let boosted = |text: &str, weight| tokenize(text).into_iter().map(move |t| (t, weight));
-        let mut terms: Vec<(String, u32)> = boosted(&self.content, 1)
-            .chain(boosted(&self.path, PATH_BOOST))
-            .chain(boosted(&self.summary, SUMMARY_BOOST))
-            .collect();
+    /// Calls `visit` with each word of the record and its weight. A repeated word comes more than once.
+    fn for_each_weighted_term(&self, visit: &mut impl FnMut(&str, u32)) {
+        for_each_term(&self.content, |term, _| visit(term, 1));
+        for_each_term(&self.path, |term, _| visit(term, PATH_BOOST));
+        for_each_term(&self.summary, |term, _| visit(term, SUMMARY_BOOST));
         for tag in &self.tags {
-            terms.extend(boosted(tag, TAG_BOOST));
+            for_each_term(tag, |term, _| visit(term, TAG_BOOST));
         }
-        terms.sort_unstable();
-        terms.dedup_by(|next, kept| {
-            let same = next.0 == kept.0;
-            if same {
-                kept.1 += next.1;
-            }
-            same
-        });
-        terms
     }
 }
 
@@ -96,43 +101,51 @@ pub struct SearchIndex {
     terms: BTreeMap<Box<str>, Vec<Posting>>,
     /// The slot number is `Posting::record`. A freed slot is used again.
     records: Vec<Option<PathMeta>>,
+    /// For each slot of `records`, the sum of the weights of its words.
+    lengths: Vec<u32>,
+    total_length: u64,
     ids: BTreeMap<String, u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SearchHit {
-    pub path: String,
-    pub score: u32,
-    pub summary: String,
-    pub tags: Vec<String>,
-    pub revision: u32,
-    pub snippet: String,
-    pub record_type: String,
-    pub status: Option<String>,
-    pub date: Option<String>,
+/// One word of a query that the index knows. A rare word weighs more.
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueryTerm {
+    text: String,
+    weight: f32,
+    is_prefix: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SearchResults {
-    pub hits: Vec<SearchHit>,
+impl QueryTerm {
+    /// `word` comes from `for_each_term`.
+    fn matches(&self, word: &str) -> bool {
+        word == self.text || (self.is_prefix && word.starts_with(&self.text))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit<'a> {
+    pub meta: &'a PathMeta,
+    pub score: f32,
+}
+
+/// One page of hits. `terms` are the query words for `matching_lines`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchResults<'a> {
+    pub hits: Vec<SearchHit<'a>>,
     pub next_cursor: Option<usize>,
-    pub truncated: bool,
+    pub terms: Vec<QueryTerm>,
 }
 
-pub fn tokenize(text: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut current = String::new();
-    for ch in text.chars() {
-        if ch.is_alphanumeric() {
-            current.push(ch.to_ascii_lowercase());
-        } else if !current.is_empty() {
-            tokens.push(std::mem::take(&mut current));
-        }
+fn add_weight(terms: &mut BTreeMap<Box<str>, Vec<Posting>>, term: &str, record: u32, weight: u32) {
+    let Some(postings) = terms.get_mut(term) else {
+        terms.insert(term.into(), vec![Posting { record, weight }]);
+        return;
+    };
+    // All words of one record are added in a row, so its posting is the last one.
+    match postings.last_mut() {
+        Some(last) if last.record == record => last.weight += weight,
+        _ => postings.push(Posting { record, weight }),
     }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
-    tokens
 }
 
 fn namespace_of(rel_path: &str) -> String {
@@ -154,15 +167,17 @@ impl SearchIndex {
         };
         let slot = slot.unwrap_or_else(|| {
             self.records.push(None);
+            self.lengths.push(0);
             self.records.len() - 1
         });
         let record = slot as u32;
-        for (term, weight) in meta.weighted_terms() {
-            self.terms
-                .entry(term.into_boxed_str())
-                .or_default()
-                .push(Posting { record, weight });
-        }
+        let mut length = 0;
+        meta.for_each_weighted_term(&mut |term, weight| {
+            add_weight(&mut self.terms, term, record, weight);
+            length += weight;
+        });
+        self.lengths[slot] = length;
+        self.total_length += u64::from(length);
         self.ids.insert(meta.path.clone(), record);
         self.records[slot] = Some(meta);
     }
@@ -172,18 +187,22 @@ impl SearchIndex {
         let Some(record) = self.ids.remove(path) else {
             return;
         };
-        let Some(meta) = self.records[record as usize].take() else {
+        let slot = record as usize;
+        let Some(meta) = self.records[slot].take() else {
             return;
         };
-        for (term, _) in meta.weighted_terms() {
-            let Some(postings) = self.terms.get_mut(term.as_str()) else {
-                continue;
+        self.total_length -= u64::from(std::mem::take(&mut self.lengths[slot]));
+        meta.for_each_weighted_term(&mut |term, _| {
+            let Some(postings) = self.terms.get_mut(term) else {
+                return;
             };
-            postings.retain(|posting| posting.record != record);
-            if postings.is_empty() {
-                self.terms.remove(term.as_str());
+            if let Some(at) = postings.iter().position(|p| p.record == record) {
+                postings.swap_remove(at);
             }
-        }
+            if postings.is_empty() {
+                self.terms.remove(term);
+            }
+        });
     }
 
     /// Builds the index from the records under `store`. `policy` names the folders to skip.
@@ -201,6 +220,7 @@ impl SearchIndex {
     fn shrink(&mut self) {
         self.terms.values_mut().for_each(Vec::shrink_to_fit);
         self.records.shrink_to_fit();
+        self.lengths.shrink_to_fit();
     }
 
     pub fn len(&self) -> usize {
@@ -222,24 +242,32 @@ impl SearchIndex {
         self.records[*self.ids.get(path)? as usize].as_ref()
     }
 
-    fn make_snippet(content: &str, position_hint: Option<usize>) -> String {
-        if content.is_empty() {
-            return String::new();
+    /// Records with `word`, each with its weight. When the index lacks the word: records with a word
+    /// that starts with it, and `true`.
+    fn find_term(&self, word: &str) -> (Vec<(u32, f32)>, bool) {
+        if let Some(postings) = self.terms.get(word) {
+            let found = postings.iter().map(|p| (p.record, p.weight as f32));
+            return (found.collect(), false);
         }
-        let center = position_hint.unwrap_or(0).min(content.len());
-        let start = center.saturating_sub(SNIPPET_RADIUS);
-        let end = (center + SNIPPET_RADIUS).min(content.len());
-        let mut start = start;
-        while start > 0 && !content.is_char_boundary(start) {
-            start -= 1;
+        let mut weights: BTreeMap<u32, u32> = BTreeMap::new();
+        if word.len() >= MIN_PREFIX_BYTES {
+            let from_word = (Bound::Included(word), Bound::Unbounded);
+            let longer_words = self
+                .terms
+                .range::<str, _>(from_word)
+                .take_while(|(term, _)| term.starts_with(word))
+                .take(MAX_PREFIX_WORDS);
+            for posting in longer_words.flat_map(|(_, postings)| postings) {
+                *weights.entry(posting.record).or_default() += posting.weight;
+            }
         }
-        let mut end = end;
-        while end < content.len() && !content.is_char_boundary(end) {
-            end += 1;
-        }
-        content[start..end].to_string()
+        let found = weights
+            .into_iter()
+            .map(|(record, weight)| (record, weight as f32 * PREFIX_WEIGHT));
+        (found.collect(), true)
     }
 
+    /// Ranks records with BM25: most distinct query words first, then the score, then the path.
     pub fn search_ranked(
         &self,
         query: &str,
@@ -247,74 +275,64 @@ impl SearchIndex {
         namespace_filter: Option<&str>,
         max_results: usize,
         cursor: usize,
-    ) -> SearchResults {
-        let mut query_tokens = tokenize(query);
-        query_tokens.sort();
-        query_tokens.dedup();
-        // record -> (score, matched tokens)
-        let mut scores: BTreeMap<u32, (u32, Vec<&str>)> = BTreeMap::new();
-        for token in &query_tokens {
-            for posting in self.terms.get(token.as_str()).into_iter().flatten() {
-                let (score, tokens) = scores.entry(posting.record).or_default();
-                *score += posting.weight;
-                tokens.push(token);
+    ) -> SearchResults<'_> {
+        let record_count = self.len() as f32;
+        let average_length = self.total_length as f32 / record_count.max(1.0);
+        let mut terms = Vec::new();
+        // For each record slot: matched query words and score.
+        let mut scores = vec![(0u32, 0f32); self.records.len()];
+        for text in unique_terms(query) {
+            let (found, is_prefix) = self.find_term(&text);
+            if found.is_empty() {
+                continue;
             }
+            let found_count = found.len() as f32;
+            let weight = (1.0 + (record_count - found_count + 0.5) / (found_count + 0.5)).ln();
+            for (record, count) in found {
+                let length = self.lengths[record as usize] as f32;
+                let norm = K1 * (1.0 - B + B * length / average_length);
+                let (matched, score) = &mut scores[record as usize];
+                *matched += 1;
+                *score += weight * count * (K1 + 1.0) / (count + norm);
+            }
+            terms.push(QueryTerm {
+                text,
+                weight,
+                is_prefix,
+            });
         }
 
         let tag_filter = tag_filter.map(str::to_lowercase);
-        let mut ranked: Vec<(&PathMeta, u32, Vec<&str>)> = scores
+        let mut ranked: Vec<(&PathMeta, u32, f32)> = scores
             .into_iter()
-            .filter_map(|(record, (score, tokens))| {
-                let meta = self.records[record as usize].as_ref()?;
+            .zip(&self.records)
+            .filter(|((matched, _), _)| *matched > 0)
+            .filter_map(|((matched, score), meta)| {
+                let meta = meta.as_ref()?;
                 let tag_ok = tag_filter
                     .as_deref()
                     .is_none_or(|tag| meta.tags.iter().any(|t| t.to_lowercase() == tag));
-                (tag_ok && meta.is_below(namespace_filter)).then_some((meta, score, tokens))
+                (tag_ok && meta.is_below(namespace_filter)).then_some((meta, matched, score))
             })
             .collect();
-
-        // Most distinct tokens first, then the score, then the path.
-        ranked.sort_by(|a, b| {
-            (b.2.len(), b.1)
-                .cmp(&(a.2.len(), a.1))
+        ranked.sort_unstable_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| b.2.total_cmp(&a.2))
                 .then_with(|| a.0.path.cmp(&b.0.path))
         });
 
         let total = ranked.len();
-        let page: Vec<_> = ranked.into_iter().skip(cursor).take(max_results).collect();
-        let next_cursor = if cursor + page.len() < total {
-            Some(cursor + page.len())
-        } else {
-            None
-        };
-
-        let hits = page
+        let hits: Vec<SearchHit> = ranked
             .into_iter()
-            .map(|(meta, score, tokens)| {
-                let lowered = meta.content.to_ascii_lowercase();
-                let offset = tokens
-                    .iter()
-                    .filter_map(|token| lowered.find(token))
-                    .min()
-                    .unwrap_or(0);
-                SearchHit {
-                    path: meta.path.clone(),
-                    score,
-                    summary: meta.summary.clone(),
-                    tags: meta.tags.clone(),
-                    revision: meta.revision,
-                    snippet: Self::make_snippet(&meta.content, Some(offset)),
-                    record_type: meta.record_type.clone(),
-                    status: meta.status.clone(),
-                    date: meta.date.clone(),
-                }
-            })
+            .skip(cursor)
+            .take(max_results)
+            .map(|(meta, _, score)| SearchHit { meta, score })
             .collect();
-
+        let end = cursor.saturating_add(hits.len());
         SearchResults {
             hits,
-            next_cursor,
-            truncated: next_cursor.is_some(),
+            next_cursor: (end < total).then_some(end),
+            terms,
         }
     }
 }

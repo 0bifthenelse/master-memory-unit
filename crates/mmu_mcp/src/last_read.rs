@@ -21,6 +21,11 @@ impl LastReadTracker {
         self.next_request_sequence
     }
 
+    /// The number that `begin_request` gave to the call in progress.
+    pub(crate) fn current_request(&self) -> u64 {
+        self.next_request_sequence
+    }
+
     pub(crate) fn complete(&mut self, request_sequence: u64, path: &str, timestamp: &str) {
         if self
             .latest

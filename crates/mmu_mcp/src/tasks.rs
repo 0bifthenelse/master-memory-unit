@@ -52,19 +52,14 @@ impl crate::McpHandler {
     }
 
     /// Finds expired task records and, unless `dry_run`, moves them to trash.
-    /// Records under a top-level directory that owns its own `internal/`
-    /// (a nested store) are left to that store's process.
+    /// A saved index can list records of a store inside this folder. They
+    /// cannot be read here, so they stay for the server of that store.
     fn task_cleanup(&mut self, dry_run: bool) -> Result<Value, String> {
         let (index, _, _) = self.search.fresh(&self.store, &self.policy)?;
         let now = time::OffsetDateTime::now_utc();
-        let root = self.store.root();
         let expired: Vec<(String, String, String, &'static str)> = index
             .records()
             .filter(|meta| meta.record_type == "TASK")
-            .filter(|meta| {
-                let first = meta.path.split('/').next().unwrap_or_default();
-                !root.join(first).join("internal").is_dir()
-            })
             .filter_map(|meta| {
                 let status = meta.status.clone().unwrap_or_default();
                 let date = meta.date.clone().unwrap_or_default();
@@ -72,6 +67,7 @@ impl crate::McpHandler {
                     mmu_core::record::task_expiry_reason(&status, &date, &meta.last_write, now)?;
                 Some((meta.path.clone(), status, date, reason))
             })
+            .filter(|(path, ..)| self.store.read_record(Path::new(path)).is_ok())
             .collect();
 
         let mut trashed = 0u64;

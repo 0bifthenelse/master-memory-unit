@@ -45,10 +45,6 @@ pub fn short_key(namespace: &str, key: &str) -> String {
     format!("MMU:{KEY_VERSION}:SHORT:{namespace}:{key}")
 }
 
-pub fn pack_key(fingerprint: &str) -> String {
-    format!("MMU:{KEY_VERSION}:PACK:{fingerprint}")
-}
-
 pub fn session_key(session: &str) -> String {
     format!("MMU:{KEY_VERSION}:SESSION:{session}")
 }

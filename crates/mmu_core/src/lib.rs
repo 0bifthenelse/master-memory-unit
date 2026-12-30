@@ -14,7 +14,7 @@ pub mod validation;
 
 pub use activity::{ActivityEvent, ActivityEventType, OpIdGen};
 pub use activity_bus::{ActivityPublisher, ActivityScope, ActivitySubscriber, ActivityWireEvent};
-pub use context::{build_context_pack, compute_cache_key, ContextChunk, ContextPack};
+pub use context::{build_context_pack, ContextChunk, ContextPack};
 pub use index::{
     aggregate_index, regenerate_index, update_index_and_ancestors, update_index_for_record,
     EntryKind, IndexEntry, IndexFile,
@@ -36,10 +36,10 @@ pub use record::{
     normalize_tags, validate_task_fields, MemoryRecord, RecordError, MAX_RECORD_TOKENS,
 };
 pub use search::cache::SearchCache;
-pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults};
+pub use search::{matching_lines, PathMeta, QueryTerm, SearchHit, SearchIndex, SearchResults};
 pub use short_memory::dedicated::redis_addr;
 pub use short_memory::{
-    lock_key, meta_key, pack_key, result_key, session_key, short_key, ShortEntry, ShortEntryType,
+    lock_key, meta_key, result_key, session_key, short_key, ShortEntry, ShortEntryType,
     ShortMemoryClient, ShortMemoryStats,
 };
 pub use validation::{

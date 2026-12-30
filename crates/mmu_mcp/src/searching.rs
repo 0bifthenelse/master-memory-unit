@@ -1,7 +1,19 @@
-//! The search and context-pack tools.
+//! `memory_search` and `memory_context_pack`. Answers leave out fields that say nothing new.
 use crate::arguments::arg_str;
-use mmu_core::build_context_pack;
+use mmu_core::{build_context_pack, matching_lines, PathMeta};
 use serde_json::{json, Value};
+
+const SNIPPET_BYTES: usize = 160;
+/// Enough to notice a changed text. `memory_read` with `metadata_only` returns the full hash.
+const SHORT_HASH_CHARS: usize = 12;
+
+fn add_task_fields(row: &mut Value, meta: &PathMeta) {
+    if meta.record_type == "TASK" {
+        row["type"] = json!(meta.record_type);
+        row["status"] = json!(meta.status);
+        row["date"] = json!(meta.date);
+    }
+}
 
 impl crate::McpHandler {
     pub(crate) fn search_generation_now(&self) -> u64 {
@@ -26,34 +38,38 @@ impl crate::McpHandler {
             self.search.fresh(&self.store, &self.policy)?;
         let results =
             index.search_ranked(&query, tag_filter, namespace_filter, max_results, cursor);
+        let hits: Vec<Value> = results
+            .hits
+            .iter()
+            .map(|hit| {
+                let meta = hit.meta;
+                let mut row = json!({
+                    "path": meta.path,
+                    "revision": meta.revision,
+                    "summary": meta.summary,
+                    "tags": meta.tags,
+                });
+                add_task_fields(&mut row, meta);
+                if include_content {
+                    row["content"] = json!(meta.content);
+                } else {
+                    let snippet = matching_lines(&meta.content, &results.terms, SNIPPET_BYTES);
+                    row["snippet"] = json!(snippet);
+                }
+                row
+            })
+            .collect();
 
-        Ok(json!({
+        let mut answer = json!({
             "index_generation": index_generation,
             "index_source": index_source,
-            "hits": results.hits.iter().map(|h| {
-                let mut hit = json!({
-                    "path": h.path,
-                    "score": h.score,
-                    "summary": h.summary,
-                    "tags": h.tags,
-                    "revision": h.revision,
-                    "snippet": h.snippet,
-                    "type": h.record_type,
-                });
-                if h.record_type == "TASK" {
-                    hit["status"] = json!(h.status);
-                    hit["date"] = json!(h.date);
-                }
-                if include_content {
-                    if let Some(meta) = index.exact_path(&h.path) {
-                        hit["content"] = json!(meta.content);
-                    }
-                }
-                hit
-            }).collect::<Vec<_>>(),
-            "next_cursor": results.next_cursor,
-            "truncated": results.truncated,
-        }))
+            "hits": hits,
+        });
+        if let Some(next_cursor) = results.next_cursor {
+            answer["next_cursor"] = json!(next_cursor);
+            answer["truncated"] = json!(true);
+        }
+        Ok(answer)
     }
 
     pub(crate) fn tool_memory_context_pack(&mut self, args: &Value) -> Result<Value, String> {
@@ -66,8 +82,7 @@ impl crate::McpHandler {
             .unwrap_or(2000);
         let max_results = args.get("max_results").and_then(Value::as_u64).unwrap_or(8) as usize;
 
-        let (index, index_source, index_generation) =
-            self.search.fresh(&self.store, &self.policy)?;
+        let (index, _, _) = self.search.fresh(&self.store, &self.policy)?;
         let pack = build_context_pack(
             index,
             &query,
@@ -76,33 +91,30 @@ impl crate::McpHandler {
             max_tokens,
             max_results,
         );
-
-        Ok(json!({
-            "index_generation": index_generation,
-            "index_source": index_source,
-            "cache_key": pack.cache_key,
-            "query_fingerprint": pack.query_fingerprint,
-            "estimated_tokens": pack.estimated_tokens,
-            "dependency_fingerprint": pack.dependency_fingerprint,
-            "created_at": pack.created_at,
-            "chunks": pack.chunks.iter().map(|c| {
-                let mut chunk = json!({
-                    "path": c.path,
-                    "revision": c.revision,
-                    "content_sha256": c.content_sha256,
-                    "summary": c.summary,
-                    "excerpt": c.excerpt,
-                    "token_estimate": c.token_estimate,
+        let chunks: Vec<Value> = pack
+            .chunks
+            .iter()
+            .map(|chunk| {
+                let meta = chunk.meta;
+                let hash = &meta.content_sha256;
+                let mut row = json!({
+                    "path": meta.path,
+                    "revision": meta.revision,
+                    "summary": meta.summary,
+                    "excerpt": chunk.excerpt,
+                    "token_estimate": chunk.token_estimate,
+                    "content_sha256": hash.get(..SHORT_HASH_CHARS).unwrap_or(hash),
                 });
-                if let Some(meta) = index.exact_path(&c.path) {
-                    chunk["type"] = json!(meta.record_type);
-                    if meta.record_type == "TASK" {
-                        chunk["status"] = json!(meta.status);
-                        chunk["date"] = json!(meta.date);
-                    }
+                add_task_fields(&mut row, meta);
+                if chunk.is_partial() {
+                    row["partial"] = json!(true);
                 }
-                chunk
-            }).collect::<Vec<_>>(),
+                row
+            })
+            .collect();
+        Ok(json!({
+            "estimated_tokens": pack.estimated_tokens,
+            "chunks": chunks,
         }))
     }
 }

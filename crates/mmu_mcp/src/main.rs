@@ -90,7 +90,7 @@ impl McpHandler {
         if name != "memory_task_cleanup" {
             self.run_periodic_task_cleanup();
         }
-        let request_sequence = self.last_read.begin_request();
+        self.last_read.begin_request();
         let start_paths = activity_for_start(name, args);
         // The scopes borrow a copy, because the tools below change the handler.
         let publisher = self.publisher.clone();
@@ -131,17 +131,6 @@ impl McpHandler {
 
         match result {
             Ok(payload) => {
-                if name == "memory_read" {
-                    if let (Some(path), Some(timestamp)) = (
-                        payload.get("path").and_then(Value::as_str),
-                        payload.get("last_read").and_then(Value::as_str),
-                    ) {
-                        self.last_read.complete(request_sequence, path, timestamp);
-                        eprintln!(
-                            "[master-memory-unit] last read updated: path={path} sequence={request_sequence}"
-                        );
-                    }
-                }
                 self.publish_activity(name, args, &payload);
                 Ok(json!({
                     "content": [{"type": "text", "text": payload.to_string()}],

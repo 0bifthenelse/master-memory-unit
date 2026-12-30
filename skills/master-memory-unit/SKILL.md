@@ -38,7 +38,7 @@ Read memory when the user asks for something remembered, or when all three are t
 
 `memory_context_pack {"query":"<project> <topic terms>", "namespace_filter":"project/<slug>", "max_results":8, "max_tokens":2000}`
 
-It returns full records, so no read follows. Skip it when this conversation already searched the project and nothing changed.
+The first two records are complete. The others show matching lines (`partial: true`): read one of those only when it decides the step. One form of a word is enough, singular and plural both match. `-` and `_` are equal in names. Skip the call when this conversation already searched the project and nothing changed.
 
 - Path known: `memory_read` with `max_tokens`, `summary_only` or `metadata_only`. Only paths or summaries needed: `memory_search`. Choose one of them, do not chain them.
 - Stop after an empty or irrelevant result. Search again only with a new lead.

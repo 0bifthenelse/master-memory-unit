@@ -18,8 +18,10 @@ import sys
 import tempfile
 import time
 
-TOOL_COUNTS = {"master-memory-unit": 24, "master-short-memory-unit": 16, "master-memory-unit-imc": 8}
+TOOL_COUNTS = {"master-memory-unit": 24, "master-short-memory-unit": 12, "master-memory-unit-imc": 8}
 AGENT = "agent:check"
+# Two words of `seed`: `letters` of 1 and 2.
+SEED_QUERY = "baaaaa caaaaa"
 
 
 class CheckFailed(Exception):
@@ -64,12 +66,16 @@ class Server:
             raise CheckFailed(f"{method} {params}: {answer['error']['message']}")
         return answer["result"]
 
-    def call(self, tool, **arguments):
+    def answer(self, tool, **arguments):
+        """The text of a successful call."""
         result = self.request("tools/call", {"name": tool, "arguments": arguments})
         text = result["content"][0]["text"]
         if result["isError"]:
             raise CheckFailed(f"{tool} {arguments}: {text}")
-        return json.loads(text)
+        return text
+
+    def call(self, tool, **arguments):
+        return json.loads(self.answer(tool, **arguments))
 
     def refusal(self, tool, **arguments):
         """The error text of a call that must fail."""
@@ -196,6 +202,25 @@ def check_search(setup):
         answer = reader.call("memory_search", query="needle")
         check("record of a fresh writer is found", paths(answer["hits"]), ["project/fresh/NOTE"])
         check("search after a fresh writer", answer["index_source"], "persisted")
+
+
+def check_words(setup):
+    with setup.server("master-memory-unit") as server:
+        path = "project/two_part/INVOICE_NOTE"
+        server.call("memory_write", path=path, summary="s", content="Invoice configuration", agent=AGENT)
+        answer = server.call("memory_search", query="invoices config", namespace_filter="project/two-part")
+        check("other word forms and a dash in the name", paths(answer["hits"]), [path])
+
+        with Server(setup.programs / "master-memory-unit", setup.env(setup.memory / "app")) as nested:
+            nested.call("memory_write", path="project/x/NOTE", summary="s", content="narwhal", agent=AGENT)
+            check("record in its own store", len(nested.call("memory_search", query="narwhal")["hits"]), 1)
+        server.call("memory_reindex", namespace="")
+        check("record of a nested store", server.call("memory_search", query="narwhal")["hits"], [])
+
+        chunks = server.call("memory_context_pack", query=SEED_QUERY)["chunks"]
+        check("pack has partial records", len(chunks) > 2)
+        check("complete records", [chunk.get("partial", False) for chunk in chunks[:2]], [False, False])
+        check("size of the others", all(len(chunk["excerpt"].encode()) <= 300 for chunk in chunks[2:]))
 
 
 def check_reads(setup):
@@ -337,27 +362,33 @@ def check_programs(setup):
 
 
 def measure(program, env):
-    """Peak memory after the first search, time of the first search, mean time of 20 more, in ms."""
+    """Peak memory after the first search, times of the first and of 20 more searches in ms, bytes of a pack."""
     def search():
         start = time.perf_counter()
-        server.call("memory_search", query=f"{letters(1, 6)} {letters(2, 6)}")
+        server.call("memory_search", query=SEED_QUERY)
         return (time.perf_counter() - start) * 1000
 
     with Server(program, env) as server:
         server.request("initialize", {})
         first = search()
         peak = server.peak_megabytes()
-        return peak, first, sum(search() for _ in range(20)) / 20
+        warm = sum(search() for _ in range(20)) / 20
+        return peak, first, warm, len(server.answer("memory_context_pack", query=SEED_QUERY))
 
 
 def print_numbers(setup, baseline, copy, records):
-    print(f"\n| Program, {records} records | Peak memory, MB | First search, ms | Warm search, ms |")
-    print("|---|---:|---:|---:|")
+    print(f"\n| Program, {records} records | Peak memory, MB | First search, ms | Warm search, ms | Context pack, bytes |")
+    print("|---|---:|---:|---:|---:|")
     rows = [("this version", setup.programs / "master-memory-unit", setup.env())]
     if baseline:
         rows.append(("baseline", baseline, setup.env(copy)))
     for label, program, env in rows:
-        print("| {} | {:.1f} | {:.1f} | {:.2f} |".format(label, *measure(program, env)))
+        print("| {} | {:.1f} | {:.1f} | {:.2f} | {} |".format(label, *measure(program, env)))
+    sizes = []
+    for name in TOOL_COUNTS:
+        with setup.server(name) as server:
+            sizes.append(f"{name} {len(json.dumps(server.request('tools/list', {}), separators=(',', ':')))}")
+    print("\nTool descriptions, bytes:", ", ".join(sizes))
 
 
 def main():
@@ -380,7 +411,7 @@ def main():
         shutil.copytree(setup.memory, copy)
         print_numbers(setup, options.baseline, copy, options.records)
         print()
-        for step in (check_search, check_reads):
+        for step in (check_search, check_words, check_reads):
             step(setup)
             print("ok", step.__name__)
         with setup.server("master-memory-unit") as server:

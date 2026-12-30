@@ -1,11 +1,10 @@
 use mmu_core::{
-    ActivityEventType, ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy,
-    SearchCache, ShortMemoryClient,
+    ActivityEventType, ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, SearchCache,
+    ShortMemoryClient,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
 
-mod context_packs;
 mod entries;
 mod locking;
 mod promoting;
@@ -21,7 +20,6 @@ const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct ShortMcpHandler {
     redis: ShortMemoryClient,
     store: MemoryStore,
-    policy: PathPolicy,
     publisher: ActivityPublisher,
     op_gen: OpIdGen,
     search: SearchCache,
@@ -30,14 +28,11 @@ pub struct ShortMcpHandler {
 impl ShortMcpHandler {
     pub fn new(addr: &str, memory_root: impl Into<std::path::PathBuf>) -> Result<Self, String> {
         let redis = ShortMemoryClient::new(addr)?;
-        let memory_root = memory_root.into();
-        let policy = PathPolicy::new(&memory_root);
-        let store = MemoryStore::open(memory_root).map_err(|e| e.to_string())?;
+        let store = MemoryStore::open(memory_root.into()).map_err(|e| e.to_string())?;
         let publisher = ActivityPublisher::new(&store);
         Ok(ShortMcpHandler {
             redis,
             store,
-            policy,
             publisher,
             op_gen: OpIdGen::new(),
             search: SearchCache::default(),
@@ -102,10 +97,6 @@ impl ShortMcpHandler {
             "short_cleanup" => self.tool_short_cleanup(args),
             "short_promote" => self.tool_short_promote(args),
             "short_search" => self.tool_short_search(args),
-            "short_context_get" => self.tool_short_context_get(args),
-            "short_context_put" => self.tool_short_context_put(args),
-            "short_context_build" => self.tool_short_context_build(args),
-            "short_invalidate" => self.tool_short_invalidate(args),
             "short_lock" => self.tool_short_lock(args),
             "short_unlock" => self.tool_short_unlock(args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
@@ -145,16 +136,16 @@ fn short_activity_for_success(
     payload: &Value,
 ) -> Vec<(ActivityEventType, String)> {
     match name {
-        "short_get" | "short_search" | "short_context_get" | "short_context_build" => {
+        "short_get" | "short_search" => {
             vec![(ActivityEventType::Read, String::new())]
         }
-        "short_put" | "short_touch" | "short_append" | "short_context_put" => {
+        "short_put" | "short_touch" | "short_append" => {
             vec![(ActivityEventType::Write, String::new())]
         }
         "short_delete" if payload.get("removed").and_then(Value::as_bool) == Some(true) => {
             vec![(ActivityEventType::Write, String::new())]
         }
-        "short_cleanup" | "short_invalidate"
+        "short_cleanup"
             if payload
                 .get("removed_count")
                 .and_then(Value::as_u64)

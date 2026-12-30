@@ -34,6 +34,12 @@ pub(super) fn walk_records(
             if name == "INDEX" || !crate::paths::is_valid_file_name(&name) {
                 continue;
             }
+            let rel = entry
+                .path()
+                .strip_prefix(root)
+                .unwrap_or(&entry.path())
+                .to_string_lossy()
+                .replace('\\', "/");
             let raw = match std::fs::read_to_string(entry.path()) {
                 Ok(raw) => raw,
                 Err(_) => continue,
@@ -42,12 +48,10 @@ pub(super) fn walk_records(
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            let rel = entry
-                .path()
-                .strip_prefix(root)
-                .unwrap_or(&entry.path())
-                .to_string_lossy()
-                .replace('\\', "/");
+            // A record of another store inside this folder. memory_read refuses it, too.
+            if record.path != rel {
+                continue;
+            }
             index.insert(PathMeta::from_record(&rel, &record));
         }
     }

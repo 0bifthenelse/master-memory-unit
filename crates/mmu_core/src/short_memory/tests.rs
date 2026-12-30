@@ -96,7 +96,6 @@ fn key_builders_use_versioned_prefix() {
         short_key("blockchain", "note1"),
         "MMU:V1:SHORT:blockchain:note1"
     );
-    assert_eq!(pack_key("abc123"), "MMU:V1:PACK:abc123");
     assert_eq!(session_key("sess-1"), "MMU:V1:SESSION:sess-1");
     assert_eq!(result_key("fp1"), "MMU:V1:RESULT:fp1");
     assert_eq!(lock_key("resource1"), "MMU:V1:LOCK:resource1");

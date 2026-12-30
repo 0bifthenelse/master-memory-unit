@@ -1,5 +1,6 @@
 use crate::prompt_grammar::PromptCommand;
 use mmu_core::index::{aggregate_index, regenerate_index, update_index_and_ancestors};
+use mmu_core::matching_lines;
 use mmu_core::path_policy::PathPolicy;
 use mmu_core::persistent::MemoryStore;
 use mmu_core::record::MemoryRecord;
@@ -9,17 +10,18 @@ use std::path::Path;
 
 const PROMPT_AGENT: &str = "agent:memory_unit_prompt";
 const MAX_HITS: usize = 10;
+const SNIPPET_BYTES: usize = 160;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SearchHitView {
     pub path: String,
-    pub score: u32,
+    pub score: f32,
     pub summary: String,
     pub snippet: String,
     pub revision: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PromptResponse {
     Listing {
         namespace: String,
@@ -107,7 +109,7 @@ impl PromptResponse {
                 let mut out = format!("query: {query}\n");
                 for hit in hits {
                     out.push_str(&format!(
-                        "  {path}  score={score}  rev={revision:08}\n    {summary}\n    ...{snippet}...\n",
+                        "  {path}  score={score:.1}  rev={revision:08}\n    {summary}\n    ...{snippet}...\n",
                         path = hit.path,
                         score = hit.score,
                         revision = hit.revision,
@@ -210,13 +212,13 @@ fn search_response(store: &MemoryStore, query: &str) -> PromptResponse {
         query: query.to_string(),
         hits: results
             .hits
-            .into_iter()
-            .map(|h| SearchHitView {
-                path: h.path,
-                score: h.score,
-                summary: h.summary,
-                snippet: h.snippet,
-                revision: h.revision,
+            .iter()
+            .map(|hit| SearchHitView {
+                path: hit.meta.path.clone(),
+                score: hit.score,
+                summary: hit.meta.summary.clone(),
+                snippet: matching_lines(&hit.meta.content, &results.terms, SNIPPET_BYTES),
+                revision: hit.meta.revision,
             })
             .collect(),
     }

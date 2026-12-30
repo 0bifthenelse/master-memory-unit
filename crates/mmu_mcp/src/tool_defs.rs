@@ -6,12 +6,12 @@ impl crate::McpHandler {
         vec![
             json!({
                 "name": "memory_initialize",
-                "description": "Returns the confined persistent-memory root and deterministic service capabilities without creating speculative memory.",
+                "description": "Returns the memory root and the server version. No other call needs it.",
                 "inputSchema": {"type": "object", "properties": {}}
             }),
             json!({
                 "name": "memory_list",
-                "description": "List direct children of a namespace and return its INDEX aggregate without writing it. The reserved unit namespace is never listed.",
+                "description": "Lists the direct children of a namespace.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -22,7 +22,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_get_index",
-                "description": "Read a namespace's stored INDEX aggregate without computing it again.",
+                "description": "Reads the stored INDEX of a namespace.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -33,7 +33,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_search",
-                "description": "Ranked search over record paths, summaries, tags and content. Path and project names match. Use namespace_filter to scope to a project.",
+                "description": "Finds records by words in path, summary, tags and text, and returns matching lines. Singular, plural and word beginnings match.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -49,7 +49,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_context_pack",
-                "description": "Builds a ranked, deduplicated, token-budgeted context pack of full records for a query.",
+                "description": "Returns the best records for a query within a token budget: the first two complete, the others as matching lines (partial).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -64,7 +64,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_read",
-                "description": "Reads a memory record by canonical path. Supports metadata-only and summary-only modes to avoid returning full content by default.",
+                "description": "Reads one record.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -81,7 +81,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_write",
-                "description": "Creates a new memory record at the given canonical path. Fails if the record already exists (use memory_update to mutate). Content is capped at 500 tokens.",
+                "description": "Creates a record of 500 tokens at most. Fails when the path exists: use memory_update.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -99,7 +99,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_append",
-                "description": "Appends text to an existing record's content under optimistic concurrency. On revision conflict returns the current revision and hash instead of overwriting.",
+                "description": "Adds text to a record. Fails when expected_revision is not current.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -113,7 +113,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_update",
-                "description": "Replaces an existing record's content under optimistic concurrency. On revision conflict returns the current revision and hash instead of overwriting. type/status/date convert or update task records.",
+                "description": "Replaces the text of a record. Fails when expected_revision is not current. type, status and date change a task.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -131,7 +131,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_move",
-                "description": "Moves a record from one canonical path to another. Fails if the source is missing or the destination already exists.",
+                "description": "Moves a record to a free path.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -143,7 +143,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_delete",
-                "description": "Moves a record to trash/ inside the memory root, preserving its namespace path so it can be restored.",
+                "description": "Moves a record to the trash.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -154,7 +154,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_restore",
-                "description": "Moves a trashed record back to its original canonical path.",
+                "description": "Returns a record from the trash to its old path.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -165,7 +165,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_purge",
-                "description": "Permanently deletes a trashed record. Only records already under trash/ may be purged. Requires confirm=true; this cannot be undone.",
+                "description": "Deletes a trashed record permanently. Needs confirm=true.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -177,7 +177,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_prune_empty",
-                "description": "Removes only confirmed index-only empty namespaces. Never follows symlinks or enters internal, trash, or unit. Rebuilds all indexes after pruning.",
+                "description": "Removes empty namespaces and rebuilds all indexes. Needs confirm=true.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -189,7 +189,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_validate",
-                "description": "Walks a namespace checking directory/file naming rules and record parseability. Never mutates. Returns a list of violations (empty means valid).",
+                "description": "Reports wrong names and damaged records. Changes nothing.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -200,7 +200,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_normalize",
-                "description": "Transactional em-dash normalization of explicitly supplied memory namespaces.",
+                "description": "Replaces em dashes in old records, in a transaction that can be recovered.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -216,7 +216,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_reindex",
-                "description": "Rebuilds INDEX aggregates for a namespace and its ancestors, and rebuilds the persistent search index under internal/search.",
+                "description": "Rebuilds all INDEX files and the search index.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -227,18 +227,17 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_stats",
-                "description": "Reports recursive record count, byte count, and token estimate for a namespace (read-only).",
+                "description": "Counts records, bytes and tokens below a namespace.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "namespace": {"type": "string", "default": ""}
-                    },
-                    "required": []
+                    }
                 }
             }),
             json!({
                 "name": "memory_history",
-                "description": "Returns the real audit-journal history for a path (timestamp/operation/agent/old-and-new revision/hash/result), oldest first. An empty list means no journaled mutation exists for that path, not that history was omitted.",
+                "description": "Lists the journaled changes of a record, oldest first.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -249,30 +248,28 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_leak_audit",
-                "description": "Scans known risk directories (home, XDG cache/data, /tmp, /var/tmp, /var/cache, /var/lib, or an explicit list) for files matching this project's memory-record content markers that live outside the memory root. Returns any hits found; an empty list is a real negative result, never fabricated.",
+                "description": "Finds record files outside the memory root.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "scan_dirs": {"type": "array", "items": {"type": "string"}, "description": "Override the default risk-directory list"},
+                        "scan_dirs": {"type": "array", "items": {"type": "string"}, "description": "Default: home, cache and temporary folders"},
                         "max_depth": {"type": "integer", "default": 6}
-                    },
-                    "required": []
+                    }
                 }
             }),
             json!({
                 "name": "memory_task_cleanup",
-                "description": "Trashes expired task records: done/cancelled 7 days after last write, open 14 days past DATE.",
+                "description": "Moves expired tasks to the trash: closed for 7 days, or open 14 days after their date.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "dry_run": {"type": "boolean", "default": false}
-                    },
-                    "required": []
+                    }
                 }
             }),
             json!({
                 "name": "memory_changes",
-                "description": "Lists records written since a date, newest first. Deleted records are not listed.",
+                "description": "Lists records written since a date, newest first, without deleted ones.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -296,7 +293,7 @@ impl crate::McpHandler {
             }),
             json!({
                 "name": "memory_duplicates",
-                "description": "Finds pairs of records that share most of their words, most similar first. Use it before a cleanup.",
+                "description": "Finds pairs of records that share most of their words.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

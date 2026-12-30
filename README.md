@@ -39,7 +39,7 @@ memory-unit ask "find deploy"
 
 ## Use
 
-Tell your agent "Remember that port 8080 is taken", or ask "What changed since Monday?". The agent selects one of 48 tools. These do the daily work:
+Tell your agent "Remember that port 8080 is taken", or ask "What changed since Monday?". The agent selects one of 44 tools. These do the daily work:
 
 | To do this | The agent calls |
 |---|---|

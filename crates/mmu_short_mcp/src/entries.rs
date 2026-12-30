@@ -1,3 +1,4 @@
+use mmu_core::search::unique_terms;
 use mmu_core::{short_key, ShortEntry, ShortEntryType};
 use serde_json::{json, Value};
 
@@ -185,7 +186,7 @@ impl ShortMcpHandler {
             .and_then(Value::as_u64)
             .unwrap_or(10) as usize;
 
-        let query_tokens = mmu_core::search::tokenize(&query);
+        let query_terms = unique_terms(&query);
         let pattern = short_key(&namespace, "*");
         let keys = self.redis.scan_keys(&pattern)?;
         let pairs = self.redis.get_many(&keys)?;
@@ -195,10 +196,10 @@ impl ShortMcpHandler {
             let Some(entry) = ShortEntry::parse(&raw) else {
                 continue;
             };
-            let content_tokens = mmu_core::search::tokenize(&entry.content);
-            let score = query_tokens
+            let content_terms = unique_terms(&entry.content);
+            let score = query_terms
                 .iter()
-                .filter(|qt| content_tokens.contains(qt))
+                .filter(|term| content_terms.binary_search(term).is_ok())
                 .count() as u32;
             if score > 0 {
                 scored.push((key, score, entry.content));
