@@ -159,7 +159,13 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let root = env::var("MMU_ROOT").unwrap_or_else(|_| DEFAULT_MEMORY_ROOT.to_string());
-    let mut handler = McpHandler::new(root).expect("failed to open memory store");
+    let mut handler = match McpHandler::new(&root) {
+        Ok(handler) => handler,
+        Err(error) => {
+            eprintln!("error: cannot open the memory folder {root}: {error}");
+            std::process::exit(1);
+        }
+    };
     let stdin = io::stdin();
     let stdout = io::stdout();
     serve_stdio(stdin.lock(), stdout.lock(), &mut |method, params| {

@@ -7,7 +7,7 @@ cd "$(git rev-parse --show-toplevel)"
 
 wrong_names=$(git ls-files --cached --others --exclude-standard \
     | grep -vE '(^|/)(Cargo\.toml|Cargo\.lock|README\.md|SKILL\.md)$' \
-    | grep -vE '^(\.?[a-z0-9][a-z0-9_-]*/)*(\.gitignore|pre-commit|[a-z0-9][a-z0-9_-]*(\.[a-z0-9]+)+)$' || true)
+    | grep -vE '^(\.?[a-z0-9][a-z0-9_-]*/)*(\.gitignore|[a-z0-9][a-z0-9_-]*(\.[a-z0-9]+)+)$' || true)
 ignored_files=$(git ls-files --cached --ignored --exclude-standard)
 
 long_files=$(git ls-files --cached --others --exclude-standard '*.rs' | while read -r file; do

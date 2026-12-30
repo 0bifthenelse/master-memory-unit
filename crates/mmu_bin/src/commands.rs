@@ -11,10 +11,11 @@ pub(crate) fn memory_root() -> String {
 }
 
 pub(crate) fn open_store_or_exit() -> MemoryStore {
-    match MemoryStore::open(memory_root()) {
+    let root = memory_root();
+    match MemoryStore::open(&root) {
         Ok(store) => store,
         Err(e) => {
-            eprintln!("error: failed to open memory store: {e}");
+            eprintln!("error: cannot open the memory folder {root}: {e}");
             std::process::exit(1);
         }
     }

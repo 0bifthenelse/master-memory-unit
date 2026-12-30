@@ -1,7 +1,7 @@
 use std::path::{Component, Path, PathBuf};
 
-/// Default persistent memory root on the storage box.
-pub const DEFAULT_MEMORY_ROOT: &str = "/master/storage/alpha/memory";
+/// Memory root when `MMU_ROOT` is not set. README.md gives the command that creates it.
+pub const DEFAULT_MEMORY_ROOT: &str = "/master/memory";
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PathError {

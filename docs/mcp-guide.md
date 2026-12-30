@@ -14,7 +14,7 @@ Each server is a child process of the client. It reads one JSON-RPC 2.0 request 
 
 ## Connect a client
 
-Use the full paths of the programs and of your home folder:
+First, [create the memory folder](../README.md#create-the-memory-folder). Then use the full paths of the programs:
 
 ```json
 {
@@ -24,7 +24,7 @@ Use the full paths of the programs and of your home folder:
       "command": "/home/you/.local/bin/master-memory-unit",
       "args": [],
       "timeout": 30000,
-      "env": {"MMU_ROOT": "/home/you/.local/share/master-memory"}
+      "env": {"MMU_ROOT": "/master/memory"}
     },
     "master-short-memory-unit": {
       "type": "stdio",
@@ -32,7 +32,7 @@ Use the full paths of the programs and of your home folder:
       "args": [],
       "timeout": 30000,
       "env": {
-        "MMU_ROOT": "/home/you/.local/share/master-memory",
+        "MMU_ROOT": "/master/memory",
         "MMU_SHORT_REDIS_ADDR": "redis+unix:///run/user/1000/master-memory/redis.sock"
       }
     },
@@ -51,7 +51,7 @@ Do not configure an idle timeout. The client keeps each server for the full sess
 
 | Variable | Meaning |
 |---|---|
-| `MMU_ROOT` | Folder of the lasting memory |
+| `MMU_ROOT` | Folder of the lasting memory. Default: `/master/memory` |
 | `MMU_SHORT_REDIS_ADDR` | Address of the private Redis: `redis+unix://` and the full path of the socket |
 
 ## Paths
@@ -196,7 +196,13 @@ Test the server with an empty folder:
 echo '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | MMU_ROOT=$(mktemp -d) master-memory-unit
 ```
 
-If this test works, make sure that your user owns `$MMU_ROOT` and can write there. Do not add permissions for other users.
+If this test works, the memory folder is the cause. Show its owner and its mode:
+
+```sh
+stat -c '%U %a' /master/memory
+```
+
+The answer must be your user name and `700`. If it is different, or if the folder does not exist, run the command from [Create the memory folder](../README.md#create-the-memory-folder). It keeps the content. Do not add permissions for other users.
 
 ### Short-memory startup failure
 
