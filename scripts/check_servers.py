@@ -1,208 +1,405 @@
 #!/usr/bin/env python3
-"""End-to-end recovery performance gate for MASTER_MEMORY_UNIT.
+"""Checks the real server programs over JSON-RPC, on an empty memory folder and a private Redis.
 
-Compares two transports for the same recovery workload against the same
-release binary and a disposable MMU_ROOT:
-
-- legacy: spawn one finite child process per operation, send one JSON-RPC
-  request, read one response, close the child (process startup included).
-- mcp: start one long-lived child, keep stdin/stdout open, send the same
-  operations one line at a time.
-
-The gate requires legacy_median / mcp_median >= 5.0 for the defined
-recovery workload (bounded memory_read, ranked memory_search,
-memory_context_pack). Standard library only.
-
-Usage: RECOVERY_PERF_TEST.py [BINARY] [ITERATIONS]
+Usage: check_servers.py --bin DIR [--baseline FILE] [--records 550]
+Exits with 1 on the first failed check. Prints peak memory and search times at the end.
 """
-
+import argparse
+import datetime
+import hashlib
 import json
 import os
+import pathlib
+import random
 import shutil
-import statistics
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 
-BINARY = sys.argv[1] if len(sys.argv) > 1 else "target/release/master-memory-unit"
-ITERATIONS = int(sys.argv[2]) if len(sys.argv) > 2 else 30
-WARMUPS = 5
-MIN_RATIO = 5.0
-
-RECORDS = [
-    ("project/alpha/DESIGN", "distributed cache design for the ingest pipeline", "btree shard lease eviction ingest pipeline throughput"),
-    ("project/alpha/PERF", "throughput numbers for the ingest pipeline benchmark", "p50 p99 latency qps ingest pipeline throughput"),
-    ("project/beta/AUTH", "oauth token rotation and refresh flow", "token refresh expiry scope rotation"),
-    ("project/beta/DEPLOY", "canary deployment gates and rollback", "canary rollback gate health"),
-    ("infra/redis/TOPOLOGY", "redis socket topology and eviction policy", "unix socket lru maxmemory redis eviction"),
-    ("infra/build/BUILD", "disposable workspace cargo build layout", "workspace crate release lto"),
-]
-QUERIES = ["ingest pipeline throughput", "token rotation refresh", "redis eviction socket", "canary rollback gate"]
-READ_PATHS = [path for path, _, _ in RECORDS]
+TOOL_COUNTS = {"master-memory-unit": 24, "master-short-memory-unit": 16, "master-memory-unit-imc": 8}
+AGENT = "agent:check"
 
 
-def rpc(id_, method, params):
-    return json.dumps({"jsonrpc": "2.0", "id": id_, "method": method, "params": params}) + "\n"
+class CheckFailed(Exception):
+    pass
 
 
-def tool_call(id_, name, arguments):
-    return rpc(id_, "tools/call", {"name": name, "arguments": arguments})
+def check(name, found, expected=True):
+    if found != expected:
+        raise CheckFailed(f"{name}: expected {expected!r}, found {found!r}")
 
 
-def start_env(root):
-    env = dict(os.environ)
-    env["MMU_ROOT"] = root
-    return env
+class Server:
+    """One server process. Requests are answered in order, one line each."""
+
+    running = []
+
+    def __init__(self, program, env):
+        self.process = subprocess.Popen(
+            [program], env=env, text=True,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        Server.running.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.stdin.close()
+        self.process.wait(timeout=10)
+        self.process.stdout.close()
+        Server.running.remove(self)
+
+    def request(self, method, params):
+        line = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        self.process.stdin.write(line + "\n")
+        self.process.stdin.flush()
+        answer = self.process.stdout.readline()
+        if not answer:
+            raise CheckFailed(f"{method}: the server closed its output")
+        answer = json.loads(answer)
+        if "error" in answer:
+            raise CheckFailed(f"{method} {params}: {answer['error']['message']}")
+        return answer["result"]
+
+    def call(self, tool, **arguments):
+        result = self.request("tools/call", {"name": tool, "arguments": arguments})
+        text = result["content"][0]["text"]
+        if result["isError"]:
+            raise CheckFailed(f"{tool} {arguments}: {text}")
+        return json.loads(text)
+
+    def refusal(self, tool, **arguments):
+        """The error text of a call that must fail."""
+        result = self.request("tools/call", {"name": tool, "arguments": arguments})
+        check(f"{tool} {arguments} is refused", result["isError"])
+        return result["content"][0]["text"]
+
+    def peak_megabytes(self):
+        # Not ru_maxrss: Linux carries the size of the parent, here Python, over into it.
+        status = pathlib.Path(f"/proc/{self.process.pid}/status").read_text()
+        line = next(line for line in status.splitlines() if line.startswith("VmHWM:"))
+        return int(line.split()[1]) / 1024
 
 
-def parse_tool_result(result):
-    """Unwraps the MCP content[0].text JSON payload from a tools/call result."""
-    return json.loads(result["content"][0]["text"])
+class Redis:
+    def __init__(self, folder):
+        self.program = shutil.which("redis-server") or shutil.which("valkey-server")
+        if not self.program:
+            raise CheckFailed("setup: install redis or valkey, these checks need a private one")
+        self.folder = folder
+        self.socket = folder / "redis.sock"
+        self.process = None
+
+    def start(self):
+        self.process = subprocess.Popen(
+            [self.program, "--port", "0", "--databases", "1", "--unixsocket", str(self.socket),
+             "--save", "", "--appendonly", "no", "--dir", str(self.folder)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                with socket.socket(socket.AF_UNIX) as client:
+                    client.connect(str(self.socket))
+                    return
+            except OSError:
+                time.sleep(0.02)
+        raise CheckFailed("setup: Redis does not answer")
+
+    def stop(self):
+        if self.process:
+            self.process.terminate()
+            self.process.wait()
+            self.process = None
+
+    def processes(self):
+        """How many processes on this machine were started with this socket."""
+        count = 0
+        for command in pathlib.Path("/proc").glob("[0-9]*/cmdline"):
+            try:
+                count += str(self.socket).encode() in command.read_bytes()
+            except OSError:
+                pass  # The process has ended.
+        return count
 
 
-def seed(root, env):
-    """Create the fixture through the persistent MCP protocol; verify responses."""
-    proc = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE, env=env, text=True)
-    next_id = 1
-    try:
-        proc.stdin.write(rpc(next_id, "initialize", {}))
-        next_id += 1
-        proc.stdin.write(tool_call(next_id, "memory_initialize", {}))
-        next_id += 1
-        for path, summary, words in RECORDS:
-            content = ("UPPERCASE RECORD CONTENT FOR %s. " % path.upper()) + " ".join([words] * 15)
-            proc.stdin.write(tool_call(next_id, "memory_write", {
-                "path": path, "summary": summary.upper(), "content": content, "agent": "agent:perf",
-                "tags": ["PERF"],
-            }))
-            next_id += 1
-        proc.stdin.flush()
-        responses = [json.loads(proc.stdout.readline()) for _ in range(next_id - 1)]
-    finally:
-        proc.stdin.close()
-        proc.wait(timeout=30)
+class Setup:
+    def __init__(self, folder, programs, redis):
+        self.programs = programs
+        self.redis = redis
+        self.memory = folder / "memory"
+        self.memory.mkdir()
+        (folder / "run").mkdir(mode=0o700)
+        self.runtime = folder / "run"
 
-    for response in responses:
-        assert "result" in response, "fixture call failed: %r" % (response,)
-    parsed_records = [parse_tool_result(r["result"]) for r in responses[2:]]
-    for path, _, _ in RECORDS:
-        found = [p for p in parsed_records if p.get("path") == path]
-        assert found and found[0].get("action") == "created", "missing fixture record %s" % path
+    def env(self, memory=None):
+        return {
+            "PATH": os.environ["PATH"],
+            "MMU_ROOT": str(memory or self.memory),
+            "XDG_RUNTIME_DIR": str(self.runtime),
+            "MMU_SHORT_REDIS_ADDR": f"redis+unix://{self.redis.socket}",
+        }
+
+    def server(self, name):
+        return Server(self.programs / name, self.env())
 
 
-def legacy_timings(root, env, ops):
-    """One finite child per operation; process startup included in each sample."""
-    samples = []
-    for op in ops:
-        proc = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                stderr=subprocess.DEVNULL, env=env, text=True)
-        proc.stdin.write(rpc(1, "initialize", {}))
-        proc.stdin.write(op[0])
-        proc.stdin.flush()
-        proc.stdout.readline()  # initialize response
-        line = proc.stdout.readline()
-        proc.stdin.close()
-        proc.wait(timeout=30)
-        response = parse_tool_result(json.loads(line)["result"])
-        op[1](response)
-        samples.append(response)
-    return samples
+def letters(number, length):
+    """A different word for each number, without digits."""
+    word = ""
+    for _ in range(length):
+        number, rest = divmod(number, 26)
+        word += chr(ord("a") + rest)
+    return word
 
 
-def mcp_session(root, env, ops):
-    """One long-lived child; same operations one line at a time."""
-    proc = subprocess.Popen([BINARY], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, env=env, text=True)
-    proc.stdin.write(rpc(0, "initialize", {}))
-    proc.stdin.flush()
-    proc.stdout.readline()
-
-    def step(payload, check):
-        proc.stdin.write(payload)
-        proc.stdin.flush()
-        response = json.loads(proc.stdout.readline())
-        assert "result" in response, "mcp call failed: %r" % (response,)
-        check(parse_tool_result(response["result"]))
-
-    for payload, check in ops:
-        step(payload, check)
-    return step, proc
+def files_below(folder):
+    """Name, size and change time of each file and folder."""
+    return {
+        str(path): (path.stat().st_mtime_ns, path.stat().st_size if path.is_file() else None)
+        for path in folder.rglob("*")
+    }
 
 
-def read_check(result):
-    assert result["path"] in READ_PATHS
-    assert result["content_sha256"] and result["revision"] >= 1
-    assert len(result["content"].encode()) <= 4096
+def paths(rows):
+    return [row["path"] for row in rows]
 
 
-def search_check(result):
-    hits = result["hits"]
-    assert isinstance(hits, list) and len(hits) >= 1
-    top = hits[0]
-    assert top["path"] in READ_PATHS
+# ---- Persistent memory ----
 
 
-def pack_check(result):
-    assert result["estimated_tokens"] > 0
-    for chunk in result["chunks"]:
-        assert chunk["path"] in READ_PATHS
+def seed(setup, records):
+    """Writes about 1.1 KB of text per record. The fixed seed makes runs comparable."""
+    chance = random.Random(7)
+    words = [letters(number, 6) for number in range(5000)]
+    with setup.server("master-memory-unit") as server:
+        for number in range(records):
+            server.call(
+                "memory_write",
+                path=f"project/p{number % 10}/NOTE_{letters(number, 4).upper()}",
+                summary=" ".join(chance.choices(words, k=6)),
+                content=" ".join(chance.choices(words, k=157)),
+                agent=AGENT,
+            )
+        server.call("memory_search", query=words[0])
 
 
-def recovery_ops(env):
-    ops = []
-    for path in READ_PATHS:
-        payload = tool_call(1, "memory_read", {"path": path, "max_bytes": 4096})
-        ops.append((payload, read_check))
-    for query in QUERIES:
-        payload = tool_call(1, "memory_search", {"query": query, "max_results": 5})
-        ops.append((payload, search_check))
-        payload = tool_call(1, "memory_context_pack", {"query": query, "max_tokens": 500, "max_results": 5})
-        ops.append((payload, pack_check))
-    return ops
+def check_search(setup):
+    with setup.server("master-memory-unit") as server:
+        check("first search of a fresh process", server.call("memory_search", query="x")["index_source"], "persisted")
+    with setup.server("master-memory-unit") as writer:
+        writer.call("memory_write", path="project/fresh/NOTE", summary="fresh", content="needle", agent=AGENT)
+    with setup.server("master-memory-unit") as reader:
+        answer = reader.call("memory_search", query="needle")
+        check("record of a fresh writer is found", paths(answer["hits"]), ["project/fresh/NOTE"])
+        check("search after a fresh writer", answer["index_source"], "persisted")
+
+
+def check_reads(setup):
+    path = "project/fresh/NOTE"
+    with setup.server("master-memory-unit") as server:
+        before = files_below(setup.memory)
+        server.call("memory_list", namespace="project")
+        server.call("memory_stats")
+        server.call("memory_read", path=path, metadata_only=True)
+        check("files after list, stats and metadata read", files_below(setup.memory) == before)
+        check("no unit folder", (setup.memory / "unit").exists(), False)
+
+        lock = setup.memory / "internal/locks" / hashlib.sha256(path.encode()).hexdigest().upper()
+        lock.touch()
+        check("read of a locked record", server.call("memory_read", path=path)["content"], "needle")
+        check("the lock name is right", "locked" in server.refusal("memory_delete", path=path).lower())
+        lock.unlink()
+
+
+def check_changes(server):
+    written = server.call("memory_write", path="project/new/NOTE", summary="s", content="c", agent=AGENT)
+    last_write = server.call("memory_read", path=written["path"], metadata_only=True)["last_write"]
+    answer = server.call("memory_changes", since=last_write, namespace_filter="project/new")
+    check("change at the exact second", paths(answer["changes"]), ["project/new/NOTE"])
+    later = datetime.datetime.fromisoformat(last_write) + datetime.timedelta(seconds=1)
+    answer = server.call("memory_changes", since=later.isoformat(), namespace_filter="project/new")
+    check("no change one second later", answer["changes"], [])
+    check("bad date", server.refusal("memory_changes", since="monday").startswith("INVALID_SINCE"))
+
+
+def check_agenda(server):
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    for name, days, status in [("TODAY", 0, "open"), ("OVERDUE", -2, "open"), ("LATER", 30, "open"), ("DONE", 0, "done")]:
+        server.call(
+            "memory_write", path=f"todo/shop/{name}", summary=name, content="c", agent=AGENT,
+            type="task", status=status, date=str(today + datetime.timedelta(days=days)),
+        )
+    tasks = server.call("memory_agenda", namespace_filter="todo/shop")["tasks"]
+    found = [(task["path"], task["overdue"]) for task in tasks]
+    check("agenda", found, [("todo/shop/OVERDUE", True), ("todo/shop/TODAY", False)])
+    server.refusal("memory_agenda", days="many")
+
+
+def check_duplicates(server):
+    text = " ".join(letters(number, 5) for number in range(30))
+    for name in ("ONE", "TWO"):
+        server.call("memory_write", path=f"project/copy/{name}", summary="same", content=text, agent=AGENT)
+    server.call("memory_write", path="project/copy/THREE", summary="other", content="different words", agent=AGENT)
+    pairs = server.call("memory_duplicates", namespace_filter="project/copy")["pairs"]
+    check("duplicates", [(pair["a"], pair["b"]) for pair in pairs], [("project/copy/ONE", "project/copy/TWO")])
+    server.refusal("memory_duplicates", threshold=0.2)
+
+
+# ---- Servers with Redis ----
+
+
+def check_short(setup):
+    with setup.server("master-short-memory-unit") as server:
+        for key in ("ONE", "TWO", "THREE"):
+            server.call("short_put", namespace="work", key=key, content=f"whale {key}", agent=AGENT)
+        check("short_get", server.call("short_get", namespace="work", key="ONE")["content"], "whale ONE")
+        check("short_list", server.call("short_list", namespace="work")["count"], 3)
+        check("short_search", len(server.call("short_search", namespace="work", query="whale")["hits"]), 3)
+        server.call(
+            "short_promote", namespace="work", key="ONE", persistent_path="project/promoted/NOTE", summary="s")
+        check("short_cleanup", server.call("short_cleanup", namespace_pattern="work", keep_count=1)["removed_count"], 2)
+    with setup.server("master-memory-unit") as server:
+        answer = server.call("memory_search", query="whale")
+        check("promoted record is found", paths(answer["hits"]), ["project/promoted/NOTE"])
+        check("search after a promotion", answer["index_source"], "persisted")
+
+
+def check_locks(setup):
+    with setup.server("master-short-memory-unit") as server:
+        def lock(agent, **more):
+            answer = server.call("short_lock", resource="shop/deploy", agent=agent, **more)
+            return answer["acquired"], answer["holder"]
+
+        def unlock(agent):
+            return server.call("short_unlock", resource="shop/deploy", agent=agent)["released"]
+
+        check("free lock", lock("agent:a"), (True, "agent:a"))
+        check("held lock", lock("agent:b"), (False, "agent:a"))
+        check("renewed lock", lock("agent:a"), (True, "agent:a"))
+        check("release by another agent", unlock("agent:b"), False)
+        check("release by the holder", unlock("agent:a"))
+        lock("agent:a", ttl_seconds=1)
+        time.sleep(1.2)
+        check("expired lock", lock("agent:b"), (True, "agent:b"))
+        refusal = server.refusal("short_lock", resource="a\nb", agent="agent:a")
+        check("bad resource", refusal.startswith("INVALID_LOCK"))
+
+
+def check_messages(setup):
+    with setup.server("master-memory-unit-imc") as server:
+        server.call("imc_post", agent="agent:alice", text="on the board")
+        check("imc_board", [message["text"] for message in server.call("imc_board")["messages"]], ["on the board"])
+        server.call("imc_dm", **{"from": "agent:alice", "to": "agent:bob", "text": "for bob"})
+        inbox = server.call("imc_inbox", agent="agent:bob")["messages"]
+        check("imc_inbox", [message["text"] for message in inbox], ["for bob"])
+        check("inbox of another agent", server.call("imc_inbox", agent="agent:alice")["messages"], [])
+        online = {entry["agent"] for entry in server.call("imc_online")["online"]}
+        check("imc_online", online, {"agent:alice", "agent:bob"})
+        stats = server.call("imc_stats")
+        counts = [stats[name] for name in ("board_count", "dm_count", "presence_count", "online_count")]
+        check("imc_stats", counts, [1, 1, 2, 2])
+
+
+def check_redis_restart(setup):
+    with setup.server("master-short-memory-unit") as short, setup.server("master-memory-unit-imc") as imc:
+        calls = [(short, "short_stats"), (imc, "imc_stats")]
+        for server, tool in calls:
+            server.call(tool)
+        setup.redis.stop()
+        for server, tool in calls:
+            server.request("initialize", {})
+            check(f"{tool} without Redis", server.refusal(tool).startswith("SHORT_MEMORY_UNAVAILABLE"))
+        check("no server starts a Redis", setup.redis.processes(), 0)
+        setup.redis.start()
+        for server, tool in calls:
+            server.call(tool)
+        check("Redis processes", setup.redis.processes(), 1)
+
+
+# ---- Programs and numbers ----
+
+
+def check_programs(setup):
+    versions = set()
+    for name in [*TOOL_COUNTS, "memory-unit"]:
+        output = subprocess.run([setup.programs / name, "--version"], capture_output=True, text=True).stdout
+        check(f"{name} --version", output.split()[:1], [name])
+        versions.add(output.split()[1])
+    check("all programs have one version", len(versions), 1)
+    for name, count in TOOL_COUNTS.items():
+        with setup.server(name) as server:
+            check(f"version of {name}", server.request("initialize", {})["serverInfo"]["version"], *versions)
+            check(f"tools of {name}", len(server.request("tools/list", {})["tools"]), count)
+
+
+def measure(program, env):
+    """Peak memory after the first search, time of the first search, mean time of 20 more, in ms."""
+    def search():
+        start = time.perf_counter()
+        server.call("memory_search", query=f"{letters(1, 6)} {letters(2, 6)}")
+        return (time.perf_counter() - start) * 1000
+
+    with Server(program, env) as server:
+        server.request("initialize", {})
+        first = search()
+        peak = server.peak_megabytes()
+        return peak, first, sum(search() for _ in range(20)) / 20
+
+
+def print_numbers(setup, baseline, copy, records):
+    print(f"\n| Program, {records} records | Peak memory, MB | First search, ms | Warm search, ms |")
+    print("|---|---:|---:|---:|")
+    rows = [("this version", setup.programs / "master-memory-unit", setup.env())]
+    if baseline:
+        rows.append(("baseline", baseline, setup.env(copy)))
+    for label, program, env in rows:
+        print("| {} | {:.1f} | {:.1f} | {:.2f} |".format(label, *measure(program, env)))
 
 
 def main():
-    root = tempfile.mkdtemp(prefix="mmu_recovery_perf_")
-    env = start_env(root)
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--bin", type=pathlib.Path, required=True, help="folder with the four programs")
+    parser.add_argument("--baseline", type=pathlib.Path, help="older master-memory-unit, for the numbers")
+    parser.add_argument("--records", type=int, default=550)
+    options = parser.parse_args()
+
+    folder = pathlib.Path(tempfile.mkdtemp(prefix="mmu-check-"))
+    redis = None
     try:
-        seed(root, env)
-        ops = recovery_ops(env)
-        # Warmups (legacy mode pays child startup per op, so warm it too).
-        for _ in range(WARMUPS):
-            legacy_timings(root, env, ops)
-            mcp_session(root, env, ops)
-
-        import time
-        legacy_ms = []
-        mcp_ms = []
-        for _ in range(ITERATIONS):
-            t0 = time.perf_counter()
-            legacy_timings(root, env, ops)
-            legacy_ms.append((time.perf_counter() - t0) * 1000.0)
-        step, proc = mcp_session(root, env, ops)
-        for _ in range(ITERATIONS):
-            t0 = time.perf_counter()
-            for payload, check in ops:
-                step(payload, check)
-            mcp_ms.append((time.perf_counter() - t0) * 1000.0)
-        proc.stdin.close()
-        proc.wait(timeout=30)
-
-        legacy_median = statistics.median(legacy_ms)
-        mcp_median = statistics.median(mcp_ms)
-        ratio = legacy_median / mcp_median if mcp_median else float("inf")
-        print("legacy median ms per recovery workload: %.3f" % legacy_median)
-        print("persistent mcp median ms per recovery workload: %.3f" % mcp_median)
-        print("speedup ratio: %.2f" % ratio)
-        if ratio < MIN_RATIO:
-            print("FAIL: ratio %.2f < required %.1f" % (ratio, MIN_RATIO), file=sys.stderr)
-            return 1
-        print("PASS: ratio %.2f >= %.1f" % (ratio, MIN_RATIO))
-        return 0
+        missing = [name for name in [*TOOL_COUNTS, "memory-unit"] if not (options.bin / name).is_file()]
+        check(f"programs missing in {options.bin}", missing, [])
+        redis = Redis(folder)
+        redis.start()
+        setup = Setup(folder, options.bin.resolve(), redis)
+        seed(setup, options.records)
+        copy = folder / "baseline"
+        shutil.copytree(setup.memory, copy)
+        print_numbers(setup, options.baseline, copy, options.records)
+        print()
+        for step in (check_search, check_reads):
+            step(setup)
+            print("ok", step.__name__)
+        with setup.server("master-memory-unit") as server:
+            for step in (check_changes, check_agenda, check_duplicates):
+                step(server)
+                print("ok", step.__name__)
+        for step in (check_short, check_locks, check_messages, check_redis_restart, check_programs):
+            step(setup)
+            print("ok", step.__name__)
+    except CheckFailed as failure:
+        sys.exit(f"FAILED {failure}")
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        for server in Server.running:
+            server.process.kill()
+            server.process.wait()
+        if redis:
+            redis.stop()
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    main()

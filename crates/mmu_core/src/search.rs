@@ -58,6 +58,17 @@ impl PathMeta {
         }
     }
 
+    /// True for a record in `namespace` or in a folder below it. No namespace means all records.
+    pub fn is_below(&self, namespace: Option<&str>) -> bool {
+        namespace.is_none_or(|ns| {
+            ns.is_empty()
+                || self
+                    .namespace
+                    .strip_prefix(ns)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
+    }
+
     /// Each distinct term of the record with its weight, sorted.
     fn weighted_terms(&self) -> Vec<(String, u32)> {
         let boosted = |text: &str, weight| tokenize(text).into_iter().map(move |t| (t, weight));
@@ -251,7 +262,6 @@ impl SearchIndex {
         }
 
         let tag_filter = tag_filter.map(str::to_lowercase);
-        let namespace_filter = namespace_filter.filter(|ns| !ns.is_empty());
         let mut ranked: Vec<(&PathMeta, u32, Vec<&str>)> = scores
             .into_iter()
             .filter_map(|(record, (score, tokens))| {
@@ -259,14 +269,7 @@ impl SearchIndex {
                 let tag_ok = tag_filter
                     .as_deref()
                     .is_none_or(|tag| meta.tags.iter().any(|t| t.to_lowercase() == tag));
-                let ns_ok = namespace_filter.is_none_or(|ns| {
-                    meta.namespace == ns
-                        || meta
-                            .namespace
-                            .strip_prefix(ns)
-                            .is_some_and(|rest| rest.starts_with('/'))
-                });
-                (tag_ok && ns_ok).then_some((meta, score, tokens))
+                (tag_ok && meta.is_below(namespace_filter)).then_some((meta, score, tokens))
             })
             .collect();
 

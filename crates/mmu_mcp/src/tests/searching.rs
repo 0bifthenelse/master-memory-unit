@@ -183,3 +183,63 @@ fn a_write_without_a_search_keeps_the_snapshot_usable_for_other_servers() {
     assert_eq!(found["hits"][0]["path"], "project/SHARED");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn changes_include_the_exact_second_and_exclude_the_one_before() {
+    let (mut handler, dir) = temp_handler();
+    let mut record = mmu_core::MemoryRecord::new(
+        "a/RECORD".to_string(),
+        "agent:test".to_string(),
+        "S".to_string(),
+        vec![],
+        "C".to_string(),
+    );
+    record.last_write = "2027-01-05T12:00:00Z".to_string();
+    handler
+        .store
+        .write_record_atomic(std::path::Path::new("a/RECORD"), &record)
+        .unwrap();
+    for (since, expected) in [
+        ("2027-01-05T12:00:00Z", 1),
+        ("2027-01-05T12:00:01Z", 0),
+        ("2027-01-05T14:00:00+02:00", 1),
+        ("2027-01-05", 1),
+        ("2027-01-06", 0),
+    ] {
+        let answer = call_payload(&mut handler, "memory_changes", json!({"since": since}));
+        assert_eq!(
+            answer["changes"].as_array().unwrap().len(),
+            expected,
+            "{since}"
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn duplicates_reach_the_threshold_and_not_one_word_less() {
+    let (mut handler, dir) = temp_handler();
+    // ONE and TWO share 4 of 5 words. ONE and THREE share 3 of 4, just under the threshold.
+    for (path, content) in [
+        ("a/ONE", "red green blue white"),
+        ("a/TWO", "red green blue white black"),
+        ("a/THREE", "red green blue"),
+        ("b/FOUR", "red green blue white"),
+    ] {
+        call_payload(
+            &mut handler,
+            "memory_write",
+            json!({"path": path, "summary": "S", "content": content, "agent": "agent:test"}),
+        );
+    }
+    let answer = call_payload(
+        &mut handler,
+        "memory_duplicates",
+        json!({"namespace_filter": "a", "threshold": 0.8}),
+    );
+    assert_eq!(
+        answer["pairs"],
+        json!([{"a": "a/ONE", "b": "a/TWO", "similarity": 0.8}])
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

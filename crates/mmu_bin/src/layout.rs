@@ -69,9 +69,6 @@ pub(crate) struct ScreenLayout {
     pub(crate) inspector: Option<Rect>,
     /// Lower-right pressure panel, if visible and fits.
     pub(crate) pressure: Option<Rect>,
-    /// Right-side header metadata start column.
-    #[allow(dead_code)]
-    pub(crate) header_right_start: u16,
     /// Root statistics row (y coordinate).
     pub(crate) root_stats_y: u16,
     /// Selected page index (for paginated groups).
@@ -80,26 +77,6 @@ pub(crate) struct ScreenLayout {
     pub(crate) total_pages: usize,
     /// Number of groups not shown on current page.
     pub(crate) hidden_count: usize,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[allow(dead_code)]
-struct LayoutCacheKey {
-    cols: u16,
-    rows: u16,
-    show_detail: bool,
-    top_level_count: usize,
-    selected_page: usize,
-    mode: ResponsiveMode,
-}
-
-/// A grounded pressure metric for the pressure panel.
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-struct PressureMetric {
-    label: &'static str,
-    numerator: u64,
-    denominator: u64,
 }
 
 /// Map group count to sector-side assignments in reference order.
@@ -184,8 +161,6 @@ impl ScreenLayout {
         let frame_h = area.height.saturating_sub(2);
         let frame = Rect::new(frame_x, frame_y, frame_w, frame_h);
 
-        let header_right_start = area.x.saturating_add(area.width).saturating_sub(1);
-
         // ── Emergency mode: core only, no sectors/panels ───────
         if mode == ResponsiveMode::Emergency {
             let cw = 11u16.min(frame_w.saturating_sub(2));
@@ -202,7 +177,6 @@ impl ScreenLayout {
                 lanes: Vec::new(),
                 inspector: None,
                 pressure: None,
-                header_right_start,
                 root_stats_y: core.y.saturating_add(ch).saturating_add(1),
                 selected_page: 0,
                 total_pages: top_level_count.saturating_add(7) / 8,
@@ -346,7 +320,6 @@ impl ScreenLayout {
             lanes,
             inspector,
             pressure,
-            header_right_start,
             root_stats_y,
             selected_page: page,
             total_pages: pages,

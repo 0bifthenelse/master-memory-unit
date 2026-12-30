@@ -57,7 +57,11 @@ pub(crate) fn canonicalize_path_args(name: &str, args: &Value) -> Result<Value, 
         "memory_purge" => (&["trashed_path"], &[]),
         "memory_list" | "memory_get_index" | "memory_validate" | "memory_reindex"
         | "memory_stats" | "memory_prune_empty" => (&[], &["namespace"]),
-        "memory_search" | "memory_context_pack" => (&[], &["namespace_filter"]),
+        "memory_search"
+        | "memory_context_pack"
+        | "memory_changes"
+        | "memory_agenda"
+        | "memory_duplicates" => (&[], &["namespace_filter"]),
         _ => (&[], &[]),
     };
     let mut canonical = args.clone();

@@ -87,8 +87,13 @@ Arguments with `?` are optional.
 | `memory_history` | `path` | Lists the changes of a record |
 | `memory_leak_audit` | `scan_dirs?`, `max_depth?` | Searches for record files outside the memory root |
 | `memory_task_cleanup` | `dry_run?` | Moves expired tasks to the trash |
+| `memory_changes` | `since`, `namespace_filter?`, `max_results?` = 50 | Lists records written since a date, newest first |
+| `memory_agenda` | `namespace_filter?`, `days?` = 14 | Lists open tasks that are overdue or due in the next days |
+| `memory_duplicates` | `namespace_filter?`, `threshold?` = 0.8, `max_results?` = 20 | Finds records that share most of their words |
 
 A task is a record with `type: "task"`, `status` (`open`, `done` or `cancelled`) and `date` (`YYYY-MM-DD`). The server moves a closed task to the trash 7 days after its last change. It moves an open task 14 days after its date.
+
+For `memory_changes`, write `since` as `YYYY-MM-DD` or as a full RFC 3339 time. A date starts at midnight UTC. Deleted records are not in the list.
 
 ## Tools for short memory
 
@@ -108,6 +113,10 @@ A task is a record with `type: "task"`, `status` (`open`, `done` or `cancelled`)
 | `short_context_get` | `cache_key` | Reads a stored context pack |
 | `short_context_put` | `cache_key`, `content`, `agent`, `ttl_seconds?` | Stores a context pack |
 | `short_invalidate` | `pattern` | Deletes entries that match a pattern |
+| `short_lock` | `resource`, `agent`, `ttl_seconds?` = 900, `note?` | Reserves a file or task for one agent |
+| `short_unlock` | `resource`, `agent` | Releases a reservation of the same agent |
+
+`short_lock` returns `acquired: false` and the name of the holder when another agent has the lock. The holder calls it again to renew the time. A lock does not stop an agent that ignores it.
 
 ## Instant Memory Channel (IMC)
 

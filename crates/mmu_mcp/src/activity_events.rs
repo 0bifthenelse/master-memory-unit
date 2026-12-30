@@ -113,6 +113,13 @@ pub(crate) fn activity_for_success(
             let ns = args.get("namespace").and_then(Value::as_str).unwrap_or("");
             vec![(ActivityEventType::Recall, ns.to_string())]
         }
+        "memory_changes" | "memory_agenda" | "memory_duplicates" => {
+            let ns = args
+                .get("namespace_filter")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            vec![(ActivityEventType::Recall, ns.to_string())]
+        }
         _ => Vec::new(),
     }
 }

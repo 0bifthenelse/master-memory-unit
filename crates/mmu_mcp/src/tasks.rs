@@ -1,4 +1,4 @@
-//! Task cleanup, periodic cleanup stamp and task argument parsing.
+//! Agenda, task cleanup, periodic cleanup stamp and task argument parsing.
 use serde_json::{json, Value};
 use std::fs;
 use std::path::Path;
@@ -9,6 +9,40 @@ const TASK_CLEANUP_INTERVAL_SECONDS: i64 = 24 * 3600;
 const CLEANUP_CHECK_INTERVAL: Duration = Duration::from_secs(3600);
 
 impl crate::McpHandler {
+    /// Open tasks with a date up to `days` after today, oldest date first.
+    pub(crate) fn tool_memory_agenda(&mut self, args: &Value) -> Result<Value, String> {
+        let namespace = args.get("namespace_filter").and_then(Value::as_str);
+        let days = match args.get("days") {
+            None | Some(Value::Null) => Some(14),
+            Some(value) => value.as_i64(),
+        }
+        .filter(|days| (0..=366).contains(days))
+        .ok_or("INVALID_DAYS: use a number from 0 to 366")?;
+        let today = time::OffsetDateTime::now_utc().date();
+        let last = (today + time::Duration::days(days)).to_string();
+        let today = today.to_string();
+
+        let (index, _, _) = self.search.fresh(&self.store, &self.policy)?;
+        // Dates are YYYY-MM-DD, so their text order is their time order.
+        let mut tasks: Vec<_> = index
+            .records()
+            .filter(|meta| meta.record_type == "TASK" && meta.status.as_deref() == Some("open"))
+            .filter(|meta| meta.is_below(namespace))
+            .filter_map(|meta| Some((meta.date.as_deref().filter(|date| **date <= *last)?, meta)))
+            .collect();
+        tasks.sort_by_key(|(date, _)| *date);
+
+        Ok(json!({
+            "today": today,
+            "tasks": tasks.iter().map(|(date, meta)| json!({
+                "path": meta.path,
+                "date": date,
+                "overdue": *date < today.as_str(),
+                "summary": meta.summary,
+            })).collect::<Vec<_>>(),
+        }))
+    }
+
     pub(crate) fn tool_memory_task_cleanup(&mut self, args: &Value) -> Result<Value, String> {
         let dry_run = args
             .get("dry_run")

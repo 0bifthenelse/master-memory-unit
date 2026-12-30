@@ -5,7 +5,6 @@ use crate::tui_state;
 
 /// A rendered directory group for one top-level namespace.
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct DirectoryGroup {
     pub(crate) heading: String,
     pub(crate) toplevel_path: String,
@@ -15,7 +14,6 @@ pub(crate) struct DirectoryGroup {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub(crate) struct DirectoryRow {
     /// Display label (lowercase name)
     pub(crate) label: String,
@@ -27,10 +25,6 @@ pub(crate) struct DirectoryRow {
     pub(crate) is_selected: bool,
     /// Value to display on the right side (compact quantity for memories, child_count for dirs)
     pub(crate) value: String,
-    /// Whether this directory is expanded (used for disclosure arrow)
-    pub(crate) expanded: bool,
-    /// Node depth (for group-model logic)
-    pub(crate) depth: u16,
 }
 
 impl ScreenLayout {
@@ -123,8 +117,6 @@ impl ScreenLayout {
                     is_record: is_rec,
                     is_selected: is_sel,
                     value,
-                    expanded: node.expanded,
-                    depth: node.depth as u16,
                 });
             }
 
@@ -145,8 +137,6 @@ impl ScreenLayout {
                         is_record: true,
                         is_selected: false,
                         value: String::new(),
-                        expanded: false,
-                        depth: 2,
                     });
                 }
             }

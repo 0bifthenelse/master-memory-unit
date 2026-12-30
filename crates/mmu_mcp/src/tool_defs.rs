@@ -270,6 +270,42 @@ impl crate::McpHandler {
                     "required": []
                 }
             }),
+            json!({
+                "name": "memory_changes",
+                "description": "Lists records written since a date, newest first. Deleted records are not listed.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "since": {"type": "string", "description": "YYYY-MM-DD (midnight UTC) or RFC 3339"},
+                        "namespace_filter": {"type": "string"},
+                        "max_results": {"type": "integer", "default": 50}
+                    },
+                    "required": ["since"]
+                }
+            }),
+            json!({
+                "name": "memory_agenda",
+                "description": "Lists open tasks that are overdue or due in the next days, oldest date first.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace_filter": {"type": "string"},
+                        "days": {"type": "integer", "default": 14, "minimum": 0, "maximum": 366}
+                    }
+                }
+            }),
+            json!({
+                "name": "memory_duplicates",
+                "description": "Finds pairs of records that share most of their words, most similar first. Use it before a cleanup.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "namespace_filter": {"type": "string"},
+                        "threshold": {"type": "number", "default": 0.8, "minimum": 0.5, "maximum": 1.0},
+                        "max_results": {"type": "integer", "default": 20}
+                    }
+                }
+            }),
         ]
     }
 }

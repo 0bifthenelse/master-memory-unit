@@ -63,3 +63,31 @@ fn task_records_require_fields_and_expire() {
     assert!(after["expired"].as_array().unwrap().is_empty());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn agenda_lists_open_tasks_inside_the_window_oldest_first() {
+    let (mut handler, dir) = temp_handler();
+    write_task_with_last_write(&handler, "todo/TODAY", "open", &days_ago_date(0), 0);
+    write_task_with_last_write(&handler, "todo/OVERDUE", "open", &days_ago_date(1), 0);
+    write_task_with_last_write(&handler, "todo/LAST_DAY", "open", &days_ago_date(-3), 0);
+    write_task_with_last_write(&handler, "todo/LATER", "open", &days_ago_date(-4), 0);
+    write_task_with_last_write(&handler, "todo/DONE", "done", &days_ago_date(0), 0);
+
+    let agenda = call_payload(&mut handler, "memory_agenda", json!({"days": 3}));
+    assert_eq!(agenda["today"], days_ago_date(0));
+    let tasks: Vec<_> = agenda["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|task| (task["path"].as_str().unwrap(), &task["overdue"]))
+        .collect();
+    assert_eq!(
+        tasks,
+        [
+            ("todo/OVERDUE", &json!(true)),
+            ("todo/TODAY", &json!(false)),
+            ("todo/LAST_DAY", &json!(false)),
+        ]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -1,6 +1,8 @@
 //! `master-memory-unit` MCP server: handler state, JSON-RPC dispatch and entry point.
 mod activity_events;
 mod arguments;
+mod changes;
+mod duplicates;
 mod last_read;
 mod maintenance;
 mod moving;
@@ -121,6 +123,9 @@ impl McpHandler {
             "memory_history" => self.tool_memory_history(args),
             "memory_leak_audit" => self.tool_memory_leak_audit(args),
             "memory_task_cleanup" => self.tool_memory_task_cleanup(args),
+            "memory_changes" => self.tool_memory_changes(args),
+            "memory_agenda" => self.tool_memory_agenda(args),
+            "memory_duplicates" => self.tool_memory_duplicates(args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
 
