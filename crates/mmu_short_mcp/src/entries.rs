@@ -15,9 +15,7 @@ impl ShortMcpHandler {
         entry.ttl_seconds = ttl_seconds;
 
         let redis_key = short_key(&namespace, &key);
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&redis_key, &entry)?;
 
         Ok(json!({
             "redis_key": redis_key,
@@ -35,14 +33,11 @@ impl ShortMcpHandler {
 
         let mut entry = self
             .redis
-            .get(&redis_key)
-            .map_err(|e| e.to_string())?
+            .get(&redis_key)?
             .ok_or_else(|| format!("no short-term entry at '{redis_key}'"))?;
 
         entry.touch_access();
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&redis_key, &entry)?;
 
         Ok(json!({
             "redis_key": redis_key,
@@ -61,7 +56,7 @@ impl ShortMcpHandler {
         let key = arg_str(args, "key")?;
         let redis_key = short_key(&namespace, &key);
 
-        let removed = self.redis.delete(&redis_key).map_err(|e| e.to_string())?;
+        let removed = self.redis.delete(&redis_key)?;
         Ok(json!({
             "redis_key": redis_key,
             "removed": removed,
@@ -76,14 +71,11 @@ impl ShortMcpHandler {
 
         let mut entry = self
             .redis
-            .get(&redis_key)
-            .map_err(|e| e.to_string())?
+            .get(&redis_key)?
             .ok_or_else(|| format!("no short-term entry at '{redis_key}'"))?;
 
         entry.touch_access();
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&redis_key, &entry)?;
 
         Ok(json!({
             "redis_key": redis_key,
@@ -96,18 +88,19 @@ impl ShortMcpHandler {
         let namespace = arg_str(args, "namespace")?;
         let pattern = short_key(&namespace, "*");
 
-        let keys = self.redis.scan_keys(&pattern).map_err(|e| e.to_string())?;
-        let mut entries = Vec::with_capacity(keys.len());
-        for key in &keys {
-            if let Some(entry) = self.redis.get(key).map_err(|e| e.to_string())? {
+        let keys = self.redis.scan_keys(&pattern)?;
+        let pairs = self.redis.get_many(&keys)?;
+        let mut entries = Vec::with_capacity(pairs.len());
+        for (key, raw) in pairs {
+            if let Some(header) = ShortEntry::parse_header(&raw) {
                 entries.push(json!({
                     "redis_key": key,
-                    "created_at": entry.created_at,
-                    "last_access": entry.last_access,
-                    "agent": entry.agent,
-                    "token_estimate": entry.token_estimate,
-                    "bytes": entry.bytes,
-                    "ttl_seconds": entry.ttl_seconds,
+                    "created_at": header.created_at,
+                    "last_access": header.last_access,
+                    "agent": header.agent,
+                    "token_estimate": header.token_estimate,
+                    "bytes": header.bytes,
+                    "ttl_seconds": header.ttl_seconds,
                 }));
             }
         }
@@ -120,11 +113,8 @@ impl ShortMcpHandler {
     }
 
     pub(super) fn tool_short_stats(&mut self) -> Result<Value, String> {
-        let stats = self.redis.memory_stats().map_err(|e| e.to_string())?;
-        let all_keys = self
-            .redis
-            .scan_keys("MMU:V1:*")
-            .map_err(|e| e.to_string())?;
+        let stats = self.redis.memory_stats()?;
+        let key_count = self.redis.dbsize()?;
 
         Ok(json!({
             "used_memory_bytes": stats.used_memory_bytes,
@@ -132,7 +122,7 @@ impl ShortMcpHandler {
             "maxmemory_policy": stats.maxmemory_policy,
             "evicted_keys": stats.evicted_keys,
             "connected_clients": stats.connected_clients,
-            "key_count": all_keys.len(),
+            "key_count": key_count,
             "deferred": ["hit_rate", "miss_rate", "context_reuse_rate", "estimated_tokens_avoided"],
         }))
     }
@@ -145,8 +135,7 @@ impl ShortMcpHandler {
 
         let mut entry = self
             .redis
-            .get(&redis_key)
-            .map_err(|e| e.to_string())?
+            .get(&redis_key)?
             .ok_or_else(|| format!("no short-term entry at '{redis_key}'"))?;
 
         entry.content.push_str(&text);
@@ -154,9 +143,7 @@ impl ShortMcpHandler {
         entry.token_estimate = entry.bytes.div_ceil(4);
         entry.touch_access();
 
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&redis_key, &entry)?;
 
         Ok(json!({
             "redis_key": redis_key,
@@ -179,10 +166,7 @@ impl ShortMcpHandler {
             short_key(&namespace_pattern, "*")
         };
 
-        let removed = self
-            .redis
-            .cleanup_oldest_first(&pattern, keep_count)
-            .map_err(|e| e.to_string())?;
+        let removed = self.redis.cleanup_oldest_first(&pattern, keep_count)?;
 
         Ok(json!({
             "mode": "oldest_first",
@@ -203,19 +187,21 @@ impl ShortMcpHandler {
 
         let query_tokens = mmu_core::search::tokenize(&query);
         let pattern = short_key(&namespace, "*");
-        let keys = self.redis.scan_keys(&pattern).map_err(|e| e.to_string())?;
+        let keys = self.redis.scan_keys(&pattern)?;
+        let pairs = self.redis.get_many(&keys)?;
 
         let mut scored: Vec<(String, u32, String)> = Vec::new();
-        for key in keys {
-            if let Some(entry) = self.redis.get(&key).map_err(|e| e.to_string())? {
-                let content_tokens = mmu_core::search::tokenize(&entry.content);
-                let score = query_tokens
-                    .iter()
-                    .filter(|qt| content_tokens.contains(qt))
-                    .count() as u32;
-                if score > 0 {
-                    scored.push((key, score, entry.content));
-                }
+        for (key, raw) in pairs {
+            let Some(entry) = ShortEntry::parse(&raw) else {
+                continue;
+            };
+            let content_tokens = mmu_core::search::tokenize(&entry.content);
+            let score = query_tokens
+                .iter()
+                .filter(|qt| content_tokens.contains(qt))
+                .count() as u32;
+            if score > 0 {
+                scored.push((key, score, entry.content));
             }
         }
         scored.sort_by_key(|hit| std::cmp::Reverse(hit.1));

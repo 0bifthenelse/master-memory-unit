@@ -6,35 +6,50 @@ use crate::{
     validate_topic, ImcMcpHandler, BOARD_CAP, BOARD_NAMESPACE, DM_CAP, DM_NAMESPACE,
 };
 
+fn escape_glob(raw: &str) -> String {
+    let mut escaped = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
+fn parse_entries(pairs: Vec<(String, String)>) -> Vec<(String, ShortEntry, Value)> {
+    let mut out = Vec::with_capacity(pairs.len());
+    for (key, raw) in pairs {
+        let Some(entry) = ShortEntry::parse(&raw) else {
+            continue;
+        };
+        if let Ok(parsed) = serde_json::from_str::<Value>(&entry.content) {
+            out.push((key, entry, parsed));
+        }
+    }
+    out
+}
+
 impl ImcMcpHandler {
+    pub(super) fn scan_pattern_entries(
+        &mut self,
+        pattern: &str,
+    ) -> Result<Vec<(String, ShortEntry, Value)>, String> {
+        let keys = self.redis.scan_keys(pattern)?;
+        let pairs = self.redis.get_many(&keys)?;
+        Ok(parse_entries(pairs))
+    }
+
     pub(super) fn scan_board_entries(
         &mut self,
     ) -> Result<Vec<(String, ShortEntry, Value)>, String> {
         let pattern = short_key(BOARD_NAMESPACE, "*");
-        let keys = self.redis.scan_keys(&pattern).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(entry) = self.redis.get(&key).map_err(|e| e.to_string())? {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&entry.content) {
-                    out.push((key, entry, parsed));
-                }
-            }
-        }
-        Ok(out)
+        self.scan_pattern_entries(&pattern)
     }
 
     pub(super) fn scan_dm_entries(&mut self) -> Result<Vec<(String, ShortEntry, Value)>, String> {
         let pattern = short_key(DM_NAMESPACE, "*");
-        let keys = self.redis.scan_keys(&pattern).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(entry) = self.redis.get(&key).map_err(|e| e.to_string())? {
-                if let Ok(parsed) = serde_json::from_str::<Value>(&entry.content) {
-                    out.push((key, entry, parsed));
-                }
-            }
-        }
-        Ok(out)
+        self.scan_pattern_entries(&pattern)
     }
 
     pub(super) fn tool_imc_post(&mut self, args: &Value) -> Result<Value, String> {
@@ -60,13 +75,10 @@ impl ImcMcpHandler {
             agent.clone(),
             content,
         );
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&redis_key, &entry)?;
         self.touch_presence(&agent, "ONLINE")?;
         self.redis
-            .cleanup_oldest_first(&short_key(BOARD_NAMESPACE, "*"), BOARD_CAP)
-            .map_err(|e| e.to_string())?;
+            .cleanup_oldest_first(&short_key(BOARD_NAMESPACE, "*"), BOARD_CAP)?;
 
         Ok(json!({
             "message_id": message_id,
@@ -132,13 +144,10 @@ impl ImcMcpHandler {
         let dm_key = format!("{}:{}", sanitize_agent(&to), message_id);
         let redis_key = short_key(DM_NAMESPACE, &dm_key);
         let entry = ShortEntry::new(ShortEntryType::Short, dm_key, from.clone(), content);
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&redis_key, &entry)?;
         self.touch_presence(&from, "ONLINE")?;
         self.redis
-            .cleanup_oldest_first(&short_key(DM_NAMESPACE, "*"), DM_CAP)
-            .map_err(|e| e.to_string())?;
+            .cleanup_oldest_first(&short_key(DM_NAMESPACE, "*"), DM_CAP)?;
 
         Ok(json!({"message_id": message_id, "redis_key": redis_key}))
     }
@@ -148,8 +157,12 @@ impl ImcMcpHandler {
         let limit = (args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize).min(50);
         self.touch_presence(&agent, "ONLINE")?;
 
+        let pattern = short_key(
+            DM_NAMESPACE,
+            &format!("{}:*", escape_glob(&sanitize_agent(&agent))),
+        );
         let mut mine: Vec<(String, ShortEntry, Value)> = self
-            .scan_dm_entries()?
+            .scan_pattern_entries(&pattern)?
             .into_iter()
             .filter(|(_, _, parsed)| {
                 parsed.get("to").and_then(Value::as_str) == Some(agent.as_str())

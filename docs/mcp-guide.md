@@ -174,8 +174,8 @@ The second line contains the message.
 | `revision conflict` | A different agent changed the record | Read the record, merge the texts, then send the new revision |
 | `RECORD_TOO_LARGE` | The text has more than 500 tokens | Write a shorter text |
 | `SEARCH_INDEX_BUSY` | A write is still active after 5 seconds | Send the call again |
-| `DEDICATED_REDIS_REQUIRED` | The address is not a private Redis on a Unix socket | Correct `MMU_SHORT_REDIS_ADDR` |
-| `SHORT_MEMORY_UNAVAILABLE` | No Redis answers on the socket | Start the Redis service |
+| `DEDICATED_REDIS_REQUIRED` | The address is not a Unix socket, or the Redis is not private | Use a private Redis on a Unix socket and correct `MMU_SHORT_REDIS_ADDR` |
+| `SHORT_MEMORY_UNAVAILABLE` | Redis did not answer on the socket | Start the Redis service; the server connects again |
 
 ## Problems
 
@@ -187,7 +187,7 @@ Ask the private Redis for an answer. Use the path of `MMU_SHORT_REDIS_ADDR`:
 redis-cli -s "$XDG_RUNTIME_DIR/master-memory/redis.sock" PING
 ```
 
-The answer is `PONG`. If the command fails, start the Redis service. The lasting memory works without Redis.
+The answer is `PONG`. If the command fails, start the Redis service. The lasting memory works without Redis. The short-memory and IMC servers still answer `initialize` and `tools/list`, and tool calls return `SHORT_MEMORY_UNAVAILABLE`. The same server works again when Redis starts.
 
 ### Root permissions or path errors
 
@@ -207,9 +207,9 @@ The answer must be your user name and `700`. If it is different, or if the folde
 
 ### Short-memory startup failure
 
-1. Run `command -v master-short-memory-unit`. The shell prints the path of the program.
-2. Send `PING` to Redis, as the previous section shows.
-3. Set `MMU_SHORT_REDIS_ADDR` when the socket has a different path.
+A wrong address stops the server at start. The error is `DEDICATED_REDIS_REQUIRED`, and the server exits with code 1. Use `redis+unix://` and the full path of the socket in `MMU_SHORT_REDIS_ADDR`, or leave the variable unset to use the default.
+
+When Redis is not running, the server starts and answers `initialize` and `tools/list`. Each tool call returns `SHORT_MEMORY_UNAVAILABLE`. Check Redis with the previous section. The same server connects again after Redis starts. You do not need to restart the MCP client.
 
 The server refuses a Redis that has a network port or more than one database. This check protects the data of other programs.
 

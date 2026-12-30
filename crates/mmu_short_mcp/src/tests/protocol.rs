@@ -33,6 +33,8 @@ fn tools_list_includes_expected_tool_names() {
         "short_context_put",
         "short_context_build",
         "short_invalidate",
+        "short_lock",
+        "short_unlock",
     ] {
         assert!(
             names.contains(&expected.to_string()),

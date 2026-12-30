@@ -3,7 +3,7 @@ use serde_json::{json, Value};
 
 use crate::{
     arg_str, dm_summary, now_rfc3339, parse_rfc3339_epoch_secs, ImcMcpHandler, ADMIN_ID,
-    DM_NAMESPACE, PRESENCE_NAMESPACE,
+    DM_NAMESPACE,
 };
 
 impl ImcMcpHandler {
@@ -136,19 +136,9 @@ impl ImcMcpHandler {
 
     pub(super) fn tool_imc_stats(&mut self) -> Result<Value, String> {
         let board_rows = self.scan_board_entries()?;
-        let dm_keys = self
-            .redis
-            .scan_keys(&short_key(DM_NAMESPACE, "*"))
-            .map_err(|e| e.to_string())?;
-        let presence_keys = self
-            .redis
-            .scan_keys(&short_key(PRESENCE_NAMESPACE, "*"))
-            .map_err(|e| e.to_string())?;
-        let online_payload = self.tool_imc_online()?;
-        let online_count = online_payload
-            .get("count")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+        let dm_keys = self.redis.scan_keys(&short_key(DM_NAMESPACE, "*"))?;
+        let (online_entries, presence_count) = self.presence_snapshot()?;
+        let online_count = online_entries.len();
 
         let mut oldest: Option<String> = None;
         let mut newest: Option<String> = None;
@@ -169,7 +159,7 @@ impl ImcMcpHandler {
         Ok(json!({
             "board_count": board_rows.len(),
             "dm_count": dm_keys.len(),
-            "presence_count": presence_keys.len(),
+            "presence_count": presence_count,
             "online_count": online_count,
             "board_oldest": oldest.unwrap_or_else(|| "NONE".to_string()),
             "board_newest": newest.unwrap_or_else(|| "NONE".to_string()),

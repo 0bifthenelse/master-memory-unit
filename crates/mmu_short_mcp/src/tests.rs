@@ -1,19 +1,22 @@
 use super::*;
 use mmu_core::MemoryRecord;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 mod context_packs;
 mod entries;
+mod locking;
 mod promoting;
 mod protocol;
 mod startup;
 
 struct TestRedis {
-    child: Child,
-    dir: std::path::PathBuf,
+    child: Option<Child>,
+    dir: PathBuf,
+    config_path: PathBuf,
+    socket_path: PathBuf,
     pub addr: String,
 }
 
@@ -29,25 +32,35 @@ impl TestRedis {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         // A unix socket confined to this test's own unique temp dir can
-        // never collide with another concurrently-running test's
-        // instance the way a guessed or even OS-assigned-then-dropped
-        // TCP port can. This also matches the real production Redis
-        // config (config/redis.conf), which is unix-socket-only.
+        // never collide with another concurrently-running test's instance.
         let socket_path = dir.join("REDIS.SOCK");
         let config_path = dir.join("redis.conf");
         {
             let mut file = std::fs::File::create(&config_path).unwrap();
             writeln!(
-                    file,
-                    "port 0\nunixsocket {}\ndir {}\nmaxmemory 8gb\nmaxmemory-policy allkeys-lru\nappendonly no\nsave \"\"\nprotected-mode no\ndaemonize no\n",
-                    socket_path.display(),
-                    dir.display()
-                )
-                .unwrap();
+                file,
+                "port 0\nunixsocket {}\ndir {}\nmaxmemory 8gb\nmaxmemory-policy allkeys-lru\nappendonly no\nsave \"\"\nprotected-mode no\ndaemonize no\ndatabases 1\n",
+                socket_path.display(),
+                dir.display()
+            )
+            .unwrap();
         }
 
+        let mut redis = TestRedis {
+            child: None,
+            addr: format!("redis+unix://{}", socket_path.display()),
+            dir,
+            config_path,
+            socket_path,
+        };
+        redis.restart();
+        redis
+    }
+
+    fn restart(&mut self) {
+        self.stop();
         let child = Command::new("redis-server")
-            .arg(&config_path)
+            .arg(&self.config_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -55,35 +68,36 @@ impl TestRedis {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if UnixStream::connect(&socket_path).is_ok() {
+            if UnixStream::connect(&self.socket_path).is_ok() {
                 break;
             }
             if Instant::now() > deadline {
                 panic!(
                     "redis-server did not become ready on socket {}",
-                    socket_path.display()
+                    self.socket_path.display()
                 );
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        self.child = Some(child);
+    }
 
-        TestRedis {
-            child,
-            dir,
-            addr: format!("redis+unix://{}", socket_path.display()),
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
 
 impl Drop for TestRedis {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
         std::fs::remove_dir_all(&self.dir).ok();
     }
 }
 
-fn temp_handler() -> (ShortMcpHandler, TestRedis, std::path::PathBuf) {
+fn temp_handler() -> (ShortMcpHandler, TestRedis, PathBuf) {
     let server = TestRedis::start();
     let memory_root = std::env::temp_dir().join(format!(
         "mmu_short_mcp_memroot_{}_{}",

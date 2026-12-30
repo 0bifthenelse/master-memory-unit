@@ -37,7 +37,7 @@ pub use record::{
 };
 pub use search::cache::SearchCache;
 pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults};
-pub use short_memory::dedicated::{redis_addr, verify_dedicated};
+pub use short_memory::dedicated::redis_addr;
 pub use short_memory::{
     lock_key, meta_key, pack_key, result_key, session_key, short_key, ShortEntry, ShortEntryType,
     ShortMemoryClient, ShortMemoryStats,

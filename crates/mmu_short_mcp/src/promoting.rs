@@ -28,8 +28,7 @@ impl ShortMcpHandler {
         let redis_key = short_key(&namespace, &key);
         let entry = self
             .redis
-            .get(&redis_key)
-            .map_err(|e| e.to_string())?
+            .get(&redis_key)?
             .ok_or_else(|| format!("no short-term entry at '{redis_key}'"))?;
 
         if self.store.read_record(Path::new(&persistent_path)).is_ok() {

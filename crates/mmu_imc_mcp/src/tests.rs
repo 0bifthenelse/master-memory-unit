@@ -2,12 +2,15 @@ use super::*;
 use mmu_core::{short_key, ShortEntry, ShortEntryType, ShortMemoryClient};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 struct TestRedis {
-    child: Child,
-    dir: std::path::PathBuf,
+    child: Option<Child>,
+    dir: PathBuf,
+    config_path: PathBuf,
+    socket_path: PathBuf,
     pub addr: String,
 }
 
@@ -28,15 +31,28 @@ impl TestRedis {
             let mut file = std::fs::File::create(&config_path).unwrap();
             writeln!(
                     file,
-                    "port 0\nunixsocket {}\ndir {}\nmaxmemory 8gb\nmaxmemory-policy allkeys-lru\nappendonly no\nsave \"\"\nprotected-mode no\ndaemonize no\n",
+                    "port 0\nunixsocket {}\ndir {}\nmaxmemory 8gb\nmaxmemory-policy allkeys-lru\nappendonly no\nsave \"\"\nprotected-mode no\ndaemonize no\ndatabases 1\n",
                     socket_path.display(),
                     dir.display()
                 )
                 .unwrap();
         }
 
+        let mut redis = TestRedis {
+            child: None,
+            addr: format!("redis+unix://{}", socket_path.display()),
+            dir,
+            config_path,
+            socket_path,
+        };
+        redis.restart();
+        redis
+    }
+
+    fn restart(&mut self) {
+        self.stop();
         let child = Command::new("redis-server")
-            .arg(&config_path)
+            .arg(&self.config_path)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
@@ -44,30 +60,31 @@ impl TestRedis {
 
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
-            if UnixStream::connect(&socket_path).is_ok() {
+            if UnixStream::connect(&self.socket_path).is_ok() {
                 break;
             }
             if Instant::now() > deadline {
                 panic!(
                     "redis-server did not become ready on socket {}",
-                    socket_path.display()
+                    self.socket_path.display()
                 );
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+        self.child = Some(child);
+    }
 
-        TestRedis {
-            child,
-            dir,
-            addr: format!("redis+unix://{}", socket_path.display()),
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
         }
     }
 }
 
 impl Drop for TestRedis {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop();
         std::fs::remove_dir_all(&self.dir).ok();
     }
 }
@@ -161,6 +178,59 @@ fn dm_send_then_recipient_inbox_contains_it_and_third_party_is_empty() {
 }
 
 #[test]
+fn inbox_pattern_matches_glob_characters_literally() {
+    let (mut handler, _server) = temp_handler();
+    call(
+        &mut handler,
+        "imc_dm",
+        json!({"from": "agent:alice", "to": "agent:*?", "text": "literal target"}),
+    );
+    call(
+        &mut handler,
+        "imc_dm",
+        json!({"from": "agent:alice", "to": "agent:ax", "text": "other target"}),
+    );
+
+    let glob_inbox = call(&mut handler, "imc_inbox", json!({"agent": "agent:*?"}));
+    assert_eq!(glob_inbox["count"], 1);
+    assert_eq!(glob_inbox["messages"][0]["text"], "literal target");
+
+    let other_inbox = call(&mut handler, "imc_inbox", json!({"agent": "agent:ax"}));
+    assert_eq!(other_inbox["count"], 1);
+    assert_eq!(other_inbox["messages"][0]["text"], "other target");
+}
+
+#[test]
+fn handler_answers_list_and_recovers_across_redis_restart() {
+    let (mut handler, mut server) = temp_handler();
+    call(
+        &mut handler,
+        "imc_presence",
+        json!({"agent": "agent:test", "status": "ONLINE"}),
+    );
+
+    server.stop();
+    let init = handler.handle_request("initialize", &json!({})).unwrap();
+    assert_eq!(init["protocolVersion"], PROTOCOL_VERSION);
+    let listed = handler.handle_request("tools/list", &json!({})).unwrap();
+    assert_eq!(listed["tools"].as_array().unwrap().len(), 8);
+
+    let error = call_err(
+        &mut handler,
+        "imc_presence",
+        json!({"agent": "agent:test", "status": "ONLINE"}),
+    );
+    assert!(error.starts_with("SHORT_MEMORY_UNAVAILABLE: "), "{error}");
+
+    server.restart();
+    call(
+        &mut handler,
+        "imc_presence",
+        json!({"agent": "agent:test", "status": "ONLINE"}),
+    );
+}
+
+#[test]
 fn stm_visibility_scan_finds_posted_board_key() {
     let (mut handler, server) = temp_handler();
     let post = call(
@@ -171,7 +241,7 @@ fn stm_visibility_scan_finds_posted_board_key() {
     let message_id = post["message_id"].as_str().unwrap().to_string();
     let expected_key = short_key(BOARD_NAMESPACE, &message_id);
 
-    let mut redis = ShortMemoryClient::open(&server.addr).unwrap();
+    let mut redis = ShortMemoryClient::new(&server.addr).unwrap();
     let entry = redis.get(&expected_key).unwrap();
     assert!(
         entry.is_some(),

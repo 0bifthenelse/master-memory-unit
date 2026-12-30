@@ -176,5 +176,31 @@ pub(super) fn tool_defs() -> Vec<Value> {
                 "required": ["pattern"]
             }
         }),
+        json!({
+            "name": "short_lock",
+            "description": "Reserves a resource between agents with a lifetime. The holder renews it by calling again, and another agent is refused while the reservation is active.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "resource": {"type": "string"},
+                    "agent": {"type": "string"},
+                    "ttl_seconds": {"type": "integer", "minimum": 1, "maximum": 3600, "default": 900},
+                    "note": {"type": "string"}
+                },
+                "required": ["resource", "agent"]
+            }
+        }),
+        json!({
+            "name": "short_unlock",
+            "description": "Releases a reservation held by this agent. Only the holder can release it.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "resource": {"type": "string"},
+                    "agent": {"type": "string"}
+                },
+                "required": ["resource", "agent"]
+            }
+        }),
     ]
 }

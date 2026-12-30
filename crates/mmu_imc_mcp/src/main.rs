@@ -148,7 +148,7 @@ pub struct ImcMcpHandler {
 
 impl ImcMcpHandler {
     pub fn new(addr: &str) -> Result<Self, String> {
-        let redis = ShortMemoryClient::open(addr).map_err(|e| e.to_string())?;
+        let redis = ShortMemoryClient::new(addr)?;
         Ok(ImcMcpHandler { redis })
     }
 }
@@ -204,7 +204,6 @@ fn main() -> io::Result<()> {
         return Ok(());
     }
     let addr = mmu_core::redis_addr().map_err(io::Error::other)?;
-    mmu_core::verify_dedicated(&addr).map_err(io::Error::other)?;
     let mut handler = ImcMcpHandler::new(&addr).map_err(io::Error::other)?;
     mmu_core::rpc::serve_stdio(
         io::stdin().lock(),

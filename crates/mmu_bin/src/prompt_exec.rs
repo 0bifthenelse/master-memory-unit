@@ -56,7 +56,7 @@ pub enum PromptResponse {
         maxmemory_bytes: Option<u64>,
         maxmemory_policy: Option<String>,
         evicted_keys: Option<u64>,
-        key_count: usize,
+        key_count: u64,
     },
     Written {
         path: String,
@@ -274,15 +274,10 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
             Err(e) => PromptResponse::Error(e.to_string()),
         },
         PromptCommand::CacheStats => {
-            let client = redis_addr()
-                .and_then(|addr| ShortMemoryClient::open(&addr).map_err(|e| e.to_string()));
-            match client {
+            match redis_addr().and_then(|addr| ShortMemoryClient::new(&addr)) {
                 Ok(mut redis) => match redis.memory_stats() {
                     Ok(stats) => {
-                        let key_count = redis
-                            .scan_keys("MMU:V1:*")
-                            .map(|keys| keys.len())
-                            .unwrap_or(0);
+                        let key_count = redis.dbsize().unwrap_or(0);
                         PromptResponse::CacheStatsReport {
                             used_memory_bytes: stats.used_memory_bytes,
                             maxmemory_bytes: stats.maxmemory_bytes,

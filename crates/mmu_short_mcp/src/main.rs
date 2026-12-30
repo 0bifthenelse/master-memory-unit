@@ -7,6 +7,7 @@ use std::io::{self, BufRead, Write};
 
 mod context_packs;
 mod entries;
+mod locking;
 mod promoting;
 mod tool_defs;
 
@@ -28,7 +29,7 @@ pub struct ShortMcpHandler {
 
 impl ShortMcpHandler {
     pub fn new(addr: &str, memory_root: impl Into<std::path::PathBuf>) -> Result<Self, String> {
-        let redis = ShortMemoryClient::open(addr).map_err(|e| e.to_string())?;
+        let redis = ShortMemoryClient::new(addr)?;
         let memory_root = memory_root.into();
         let policy = PathPolicy::new(&memory_root);
         let store = MemoryStore::open(memory_root).map_err(|e| e.to_string())?;
@@ -105,6 +106,8 @@ impl ShortMcpHandler {
             "short_context_put" => self.tool_short_context_put(args),
             "short_context_build" => self.tool_short_context_build(args),
             "short_invalidate" => self.tool_short_invalidate(args),
+            "short_lock" => self.tool_short_lock(args),
+            "short_unlock" => self.tool_short_unlock(args),
             _ => return Err((-32602, format!("unknown tool: {name}"))),
         };
 
@@ -174,7 +177,6 @@ fn run_main_with_io(
     addr: &str,
     memory_root: impl Into<std::path::PathBuf>,
 ) -> io::Result<()> {
-    mmu_core::verify_dedicated(addr).map_err(io::Error::other)?;
     let mut handler = ShortMcpHandler::new(addr, memory_root).map_err(io::Error::other)?;
     mmu_core::rpc::serve_stdio(input, output, &mut |method, params| {
         handler.handle_request(method, params)

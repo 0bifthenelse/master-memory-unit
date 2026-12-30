@@ -12,8 +12,7 @@ impl ShortMcpHandler {
 
         let entry = self
             .redis
-            .get(&redis_key)
-            .map_err(|e| e.to_string())?
+            .get(&redis_key)?
             .ok_or_else(|| format!("no cached pack at '{redis_key}'"))?;
 
         Ok(json!({
@@ -35,9 +34,7 @@ impl ShortMcpHandler {
         entry.ttl_seconds = ttl_seconds;
 
         let redis_key = pack_key(&cache_key);
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&redis_key, &entry)?;
 
         Ok(json!({
             "cache_key": cache_key,
@@ -69,7 +66,7 @@ impl ShortMcpHandler {
 
         let (index, _, _) = self.search.fresh(&self.store, &self.policy)?;
 
-        if let Some(entry) = self.redis.get(&redis_key).map_err(|e| e.to_string())? {
+        if let Some(entry) = self.redis.get(&redis_key)? {
             if let Some(pack) = ContextPack::parse(&entry.content) {
                 if pack.is_fresh(index) {
                     return Ok(context_pack_response(&pack, "hit"));
@@ -94,19 +91,17 @@ impl ShortMcpHandler {
         );
         cache_entry.fingerprint = pack.dependency_fingerprint.clone();
         cache_entry.ttl_seconds = Some(pack.ttl_seconds);
-        self.redis
-            .put(&pack_key(&pack.cache_key), &cache_entry)
-            .map_err(|e| e.to_string())?;
+        self.redis.put(&pack_key(&pack.cache_key), &cache_entry)?;
 
         Ok(context_pack_response(&pack, "miss"))
     }
 
     pub(super) fn tool_short_invalidate(&mut self, args: &Value) -> Result<Value, String> {
         let pattern = arg_str(args, "pattern")?;
-        let keys = self.redis.scan_keys(&pattern).map_err(|e| e.to_string())?;
+        let keys = self.redis.scan_keys(&pattern)?;
         let mut removed = Vec::with_capacity(keys.len());
         for key in keys {
-            if self.redis.delete(&key).map_err(|e| e.to_string())? {
+            if self.redis.delete(&key)? {
                 removed.push(key);
             }
         }

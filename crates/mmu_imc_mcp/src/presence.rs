@@ -19,9 +19,7 @@ impl ImcMcpHandler {
         })
         .to_string();
         let entry = ShortEntry::new(ShortEntryType::Short, sanitized, agent.to_string(), content);
-        self.redis
-            .put(&redis_key, &entry)
-            .map_err(|e| e.to_string())
+        self.redis.put(&redis_key, &entry)
     }
 
     pub(super) fn tool_imc_presence(&mut self, args: &Value) -> Result<Value, String> {
@@ -38,15 +36,18 @@ impl ImcMcpHandler {
         Ok(json!({"agent": agent, "status": status, "last_seen": now_rfc3339()}))
     }
 
-    pub(super) fn tool_imc_online(&mut self) -> Result<Value, String> {
+    /// One pass over presence entries: the online agents and the number of presence keys.
+    pub(super) fn presence_snapshot(&mut self) -> Result<(Vec<Value>, usize), String> {
         let pattern = short_key(PRESENCE_NAMESPACE, "*");
-        let keys = self.redis.scan_keys(&pattern).map_err(|e| e.to_string())?;
+        let keys = self.redis.scan_keys(&pattern)?;
+        let presence_count = keys.len();
+        let pairs = self.redis.get_many(&keys)?;
         let now = OffsetDateTime::now_utc().unix_timestamp();
 
         let mut online: Vec<(String, Value)> = Vec::new();
         let mut stale_keys: Vec<String> = Vec::new();
-        for key in keys {
-            let Some(entry) = self.redis.get(&key).map_err(|e| e.to_string())? else {
+        for (key, raw) in pairs {
+            let Some(entry) = ShortEntry::parse(&raw) else {
                 continue;
             };
             let Ok(parsed) = serde_json::from_str::<Value>(&entry.content) else {
@@ -80,7 +81,13 @@ impl ImcMcpHandler {
             let _ = self.redis.delete(&key);
         }
         online.sort_by(|a, b| b.0.cmp(&a.0));
-        let entries: Vec<Value> = online.into_iter().map(|(_, v)| v).collect();
-        Ok(json!({"online": entries, "count": entries.len()}))
+        let entries: Vec<Value> = online.into_iter().map(|(_, value)| value).collect();
+        Ok((entries, presence_count))
+    }
+
+    pub(super) fn tool_imc_online(&mut self) -> Result<Value, String> {
+        let (entries, _) = self.presence_snapshot()?;
+        let count = entries.len();
+        Ok(json!({"online": entries, "count": count}))
     }
 }

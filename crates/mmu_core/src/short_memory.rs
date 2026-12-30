@@ -2,6 +2,7 @@ use crate::record::now_rfc3339;
 use redis::{Commands, RedisError};
 
 pub mod dedicated;
+pub mod locks;
 
 pub const KEY_VERSION: &str = "V1";
 
@@ -78,6 +79,20 @@ pub struct ShortEntry {
     pub content: String,
 }
 
+/// Fields of the first line of a stored entry, borrowed from the raw value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortEntryHeader<'a> {
+    pub entry_type: ShortEntryType,
+    pub key: &'a str,
+    pub created_at: &'a str,
+    pub last_access: &'a str,
+    pub agent: &'a str,
+    pub fingerprint: &'a str,
+    pub token_estimate: u64,
+    pub bytes: u64,
+    pub ttl_seconds: Option<u64>,
+}
+
 impl ShortEntry {
     pub fn new(entry_type: ShortEntryType, key: String, agent: String, content: String) -> Self {
         let timestamp = now_rfc3339();
@@ -117,19 +132,20 @@ impl ShortEntry {
         )
     }
 
-    pub fn parse(raw: &str) -> Option<Self> {
-        let (header, content) = raw.split_once('\n')?;
+    /// Reads the first line of a stored entry without its content.
+    pub fn parse_header(raw: &str) -> Option<ShortEntryHeader<'_>> {
+        let (header, _) = raw.split_once('\n')?;
         let fields: Vec<&str> = header.splitn(9, '\t').collect();
         if fields.len() != 9 {
             return None;
         }
-        Some(ShortEntry {
+        Some(ShortEntryHeader {
             entry_type: ShortEntryType::parse(fields[0])?,
-            key: fields[1].to_string(),
-            created_at: fields[2].to_string(),
-            last_access: fields[3].to_string(),
-            agent: fields[4].to_string(),
-            fingerprint: fields[5].to_string(),
+            key: fields[1],
+            created_at: fields[2],
+            last_access: fields[3],
+            agent: fields[4],
+            fingerprint: fields[5],
             token_estimate: fields[6].parse().ok()?,
             bytes: fields[7].parse().ok()?,
             ttl_seconds: if fields[8].is_empty() {
@@ -137,98 +153,217 @@ impl ShortEntry {
             } else {
                 fields[8].parse().ok()
             },
+        })
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let header = Self::parse_header(raw)?;
+        let (_, content) = raw.split_once('\n')?;
+        Some(ShortEntry {
+            entry_type: header.entry_type,
+            key: header.key.to_string(),
+            created_at: header.created_at.to_string(),
+            last_access: header.last_access.to_string(),
+            agent: header.agent.to_string(),
+            fingerprint: header.fingerprint.to_string(),
+            token_estimate: header.token_estimate,
+            bytes: header.bytes,
+            ttl_seconds: header.ttl_seconds,
             content: content.to_string(),
         })
     }
 }
 
-/// Thin synchronous client over the dedicated master-short-memory-unit
-/// Redis instance. Not authoritative: values here are always reconstructible
-/// or explicitly promoted from master-memory-unit.
+/// Client of the private master-short-memory-unit Redis instance. It connects on
+/// the first command and connects again once after a lost connection. Not
+/// authoritative: values here are always reconstructible or explicitly
+/// promoted from master-memory-unit.
 pub struct ShortMemoryClient {
-    connection: redis::Connection,
+    addr: String,
+    connection: Option<redis::Connection>,
+}
+
+fn config_value(
+    connection: &mut redis::Connection,
+    key: &str,
+) -> redis::RedisResult<Option<String>> {
+    let values: Vec<String> = redis::cmd("CONFIG").arg("GET").arg(key).query(connection)?;
+    Ok(values
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .find(|pair| pair[0] == key)
+        .map(|pair| pair[1].clone()))
+}
+
+fn is_disconnect(error: &RedisError) -> bool {
+    error.is_io_error() || error.is_connection_dropped() || error.is_connection_refusal()
+}
+
+fn unavailable_error(socket: &str, error: &RedisError) -> String {
+    format!("SHORT_MEMORY_UNAVAILABLE: {socket}: {error}")
 }
 
 impl ShortMemoryClient {
-    pub fn open(addr: &str) -> Result<Self, RedisError> {
-        let client = redis::Client::open(addr)?;
-        let connection = client.get_connection()?;
-        Ok(ShortMemoryClient { connection })
+    /// Client for `addr`, checked as a Unix socket address and not yet connected.
+    pub fn new(addr: &str) -> Result<Self, String> {
+        dedicated::dedicated_socket(addr)?;
+        Ok(ShortMemoryClient {
+            addr: addr.to_string(),
+            connection: None,
+        })
     }
 
-    pub fn ping(&mut self) -> Result<String, RedisError> {
-        redis::cmd("PING").query(&mut self.connection)
+    fn socket(&self) -> &str {
+        self.addr.strip_prefix("redis+unix://").unwrap_or_default()
     }
 
-    pub fn config_get(&mut self, key: &str) -> Result<Option<String>, RedisError> {
-        let values: Vec<String> = redis::cmd("CONFIG")
-            .arg("GET")
-            .arg(key)
-            .query(&mut self.connection)?;
-        Ok(values
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .find(|pair| pair[0] == key)
-            .map(|pair| pair[1].clone()))
-    }
-
-    pub fn put(&mut self, redis_key: &str, entry: &ShortEntry) -> Result<(), RedisError> {
-        match entry.ttl_seconds {
-            Some(ttl) => self.connection.set_ex(redis_key, entry.serialize(), ttl),
-            None => self.connection.set(redis_key, entry.serialize()),
+    fn command_error(&self, error: RedisError) -> String {
+        if is_disconnect(&error) {
+            unavailable_error(self.socket(), &error)
+        } else {
+            error.to_string()
         }
     }
 
-    pub fn get(&mut self, redis_key: &str) -> Result<Option<ShortEntry>, RedisError> {
-        let raw: Option<String> = self.connection.get(redis_key)?;
+    fn connect(&self) -> Result<redis::Connection, String> {
+        let socket = self.socket();
+        let client = redis::Client::open(self.addr.as_str())
+            .map_err(|error| unavailable_error(socket, &error))?;
+        let mut connection = client
+            .get_connection()
+            .map_err(|error| unavailable_error(socket, &error))?;
+        for (key, expected) in [("port", "0"), ("databases", "1"), ("unixsocket", socket)] {
+            let found = config_value(&mut connection, key)
+                .map_err(|error| unavailable_error(socket, &error))?;
+            if found.as_deref() != Some(expected) {
+                return Err(format!(
+                    "DEDICATED_REDIS_REQUIRED: {key} is {}, expected {expected}",
+                    found.as_deref().unwrap_or("not set")
+                ));
+            }
+        }
+        Ok(connection)
+    }
+
+    fn run<T>(
+        &mut self,
+        mut command: impl FnMut(&mut redis::Connection) -> redis::RedisResult<T>,
+    ) -> Result<T, String> {
+        if let Some(connection) = self.connection.as_mut() {
+            match command(connection) {
+                Err(error) if is_disconnect(&error) => self.connection = None,
+                result => return result.map_err(|error| error.to_string()),
+            }
+        }
+        let connection = self.connect()?;
+        command(self.connection.insert(connection)).map_err(|error| self.command_error(error))
+    }
+
+    pub fn ping(&mut self) -> Result<String, String> {
+        self.run(|connection| redis::cmd("PING").query::<String>(connection))
+    }
+
+    pub fn put(&mut self, redis_key: &str, entry: &ShortEntry) -> Result<(), String> {
+        let serialized = entry.serialize();
+        self.run(|connection| -> redis::RedisResult<()> {
+            match entry.ttl_seconds {
+                Some(ttl) => connection.set_ex(redis_key, &serialized, ttl),
+                None => connection.set(redis_key, &serialized),
+            }
+        })
+    }
+
+    pub fn get(&mut self, redis_key: &str) -> Result<Option<ShortEntry>, String> {
+        let raw = self.run(|connection| {
+            redis::cmd("GET")
+                .arg(redis_key)
+                .query::<Option<String>>(connection)
+        })?;
         Ok(raw.and_then(|r| ShortEntry::parse(&r)))
     }
 
-    pub fn delete(&mut self, redis_key: &str) -> Result<bool, RedisError> {
-        let removed: i64 = self.connection.del(redis_key)?;
+    pub fn delete(&mut self, redis_key: &str) -> Result<bool, String> {
+        let removed =
+            self.run(|connection| -> redis::RedisResult<i64> { connection.del(redis_key) })?;
         Ok(removed > 0)
     }
 
-    pub fn exists(&mut self, redis_key: &str) -> Result<bool, RedisError> {
-        self.connection.exists(redis_key)
+    /// Reads raw values for `keys` in batches of 256; missing keys are skipped.
+    pub fn get_many(&mut self, keys: &[String]) -> Result<Vec<(String, String)>, String> {
+        let mut pairs = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(256) {
+            let values: Vec<Option<String>> =
+                self.run(|connection| redis::cmd("MGET").arg(chunk).query(connection))?;
+            for (key, value) in chunk.iter().zip(values) {
+                if let Some(raw) = value {
+                    pairs.push((key.clone(), raw));
+                }
+            }
+        }
+        Ok(pairs)
     }
 
-    /// Explicit oldest-first cleanup: scans keys matching `pattern`, parses
-    /// each entry's CREATED_AT, and deletes the oldest entries until at most
-    /// `keep_count` remain. Returns the keys that were removed.
+    /// Explicit oldest-first cleanup: scans keys matching `pattern`, reads each
+    /// entry's CREATED_AT, and deletes the oldest entries until at most
+    /// `keep_count` remain. Returns the keys that were removed, oldest first.
     pub fn cleanup_oldest_first(
         &mut self,
         pattern: &str,
         keep_count: usize,
-    ) -> Result<Vec<String>, RedisError> {
-        let keys: Vec<String> = self.connection.scan_match(pattern)?.collect();
+    ) -> Result<Vec<String>, String> {
+        let keys = self.scan_keys(pattern)?;
+        let pairs = self.get_many(&keys)?;
 
-        let mut dated: Vec<(String, String)> = Vec::with_capacity(keys.len());
-        for key in keys {
-            if let Some(entry) = self.get(&key)? {
-                dated.push((key, entry.created_at));
+        let mut dated: Vec<(String, String)> = Vec::with_capacity(pairs.len());
+        for (key, raw) in pairs {
+            if let Some(header) = ShortEntry::parse_header(&raw) {
+                dated.push((key, header.created_at.to_string()));
             }
         }
-        dated.sort_by(|a, b| a.1.cmp(&b.1));
+        dated.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
         let removable = dated.len().saturating_sub(keep_count);
-        let mut removed = Vec::with_capacity(removable);
-        for (key, _) in dated.into_iter().take(removable) {
-            self.delete(&key)?;
-            removed.push(key);
+        let removed: Vec<String> = dated
+            .into_iter()
+            .take(removable)
+            .map(|(key, _)| key)
+            .collect();
+        if !removed.is_empty() {
+            self.run(|connection| -> redis::RedisResult<()> {
+                let _: i64 = redis::cmd("DEL")
+                    .arg(removed.as_slice())
+                    .query(connection)?;
+                Ok(())
+            })?;
         }
         Ok(removed)
     }
 
-    pub fn scan_keys(&mut self, pattern: &str) -> Result<Vec<String>, RedisError> {
-        let iter: redis::Iter<'_, String> = self.connection.scan_match(pattern)?;
-        Ok(iter.collect())
+    pub fn scan_keys(&mut self, pattern: &str) -> Result<Vec<String>, String> {
+        self.run(|connection| -> redis::RedisResult<Vec<String>> {
+            let mut scan = redis::cmd("SCAN");
+            scan.cursor_arg(0)
+                .arg("MATCH")
+                .arg(pattern)
+                .arg("COUNT")
+                .arg(1000);
+            let mut keys: Vec<String> = scan.iter(connection)?.collect();
+            keys.sort();
+            keys.dedup();
+            Ok(keys)
+        })
     }
 
-    pub fn memory_stats(&mut self) -> Result<ShortMemoryStats, RedisError> {
-        let info: String = redis::cmd("INFO").query(&mut self.connection)?;
+    pub fn memory_stats(&mut self) -> Result<ShortMemoryStats, String> {
+        let info = self.run(|connection| redis::cmd("INFO").query::<String>(connection))?;
         Ok(ShortMemoryStats::from_info(&info))
+    }
+
+    /// Number of keys in the whole Redis database.
+    pub fn dbsize(&mut self) -> Result<u64, String> {
+        let count = self.run(|connection| redis::cmd("DBSIZE").query::<i64>(connection))?;
+        Ok(count.max(0) as u64)
     }
 }
 
@@ -262,300 +397,4 @@ impl ShortMemoryStats {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn key_builders_use_versioned_prefix() {
-        assert_eq!(
-            short_key("blockchain", "note1"),
-            "MMU:V1:SHORT:blockchain:note1"
-        );
-        assert_eq!(pack_key("abc123"), "MMU:V1:PACK:abc123");
-        assert_eq!(session_key("sess-1"), "MMU:V1:SESSION:sess-1");
-        assert_eq!(result_key("fp1"), "MMU:V1:RESULT:fp1");
-        assert_eq!(lock_key("resource1"), "MMU:V1:LOCK:resource1");
-        assert_eq!(meta_key("k1"), "MMU:V1:META:k1");
-    }
-
-    #[test]
-    fn entry_round_trips_through_serialize_and_parse() {
-        let mut entry = ShortEntry::new(
-            ShortEntryType::Short,
-            "blockchain:note1".to_string(),
-            "agent:pi".to_string(),
-            "cached reasoning about reentrancy".to_string(),
-        );
-        entry.fingerprint = "fp-abc".to_string();
-        entry.ttl_seconds = Some(3600);
-
-        let serialized = entry.serialize();
-        let parsed = ShortEntry::parse(&serialized).unwrap();
-        assert_eq!(parsed, entry);
-    }
-
-    #[test]
-    fn entry_without_ttl_round_trips_with_none() {
-        let entry = ShortEntry::new(
-            ShortEntryType::Pack,
-            "pack1".to_string(),
-            "agent:pi".to_string(),
-            "packed content".to_string(),
-        );
-        let parsed = ShortEntry::parse(&entry.serialize()).unwrap();
-        assert_eq!(parsed.ttl_seconds, None);
-    }
-
-    #[test]
-    fn touch_access_updates_last_access_only() {
-        let mut entry = ShortEntry::new(
-            ShortEntryType::Meta,
-            "k".to_string(),
-            "agent:pi".to_string(),
-            "c".to_string(),
-        );
-        let created_before = entry.created_at.clone();
-        entry.touch_access();
-        assert_eq!(entry.created_at, created_before);
-    }
-
-    #[test]
-    fn parse_rejects_malformed_header() {
-        assert!(ShortEntry::parse("not enough fields\ncontent").is_none());
-    }
-
-    use std::io::Write;
-    use std::os::unix::net::UnixStream;
-    use std::process::{Child, Command, Stdio};
-    use std::time::{Duration, Instant};
-
-    struct TestRedis {
-        child: Child,
-        dir: std::path::PathBuf,
-        pub addr: String,
-    }
-
-    impl TestRedis {
-        fn start() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "mmu_short_memory_test_{}_{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir_all(&dir).unwrap();
-            // A unix socket confined to this test's own unique temp dir can
-            // never collide with another concurrently-running test's
-            // instance the way a guessed or even OS-assigned-then-dropped
-            // TCP port can (a prior port-based version of this fixture hit
-            // exactly that race: a freed ephemeral port could be re-handed
-            // to a second concurrent test before the first test's
-            // redis-server finished binding it. The readiness check could pass
-            // against the wrong instance because it only verifies that some server answers.
-            // This also matches the production Redis config (config/redis.conf), which is
-            // unix-socket-only.
-            let socket_path = dir.join("REDIS.SOCK");
-            let config_path = dir.join("redis.conf");
-            {
-                let mut file = std::fs::File::create(&config_path).unwrap();
-                writeln!(
-                    file,
-                    "port 0\nunixsocket {}\ndir {}\nmaxmemory 8gb\nmaxmemory-policy allkeys-lru\nappendonly no\nsave \"\"\nprotected-mode no\ndaemonize no\ndatabases 1\n",
-                    socket_path.display(),
-                    dir.display()
-                )
-                .unwrap();
-            }
-
-            let child = Command::new("redis-server")
-                .arg(&config_path)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("redis-server must be installed to run short_memory live tests");
-
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                if UnixStream::connect(&socket_path).is_ok() {
-                    break;
-                }
-                if Instant::now() > deadline {
-                    panic!(
-                        "redis-server did not become ready on socket {}",
-                        socket_path.display()
-                    );
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-
-            TestRedis {
-                child,
-                dir,
-                addr: format!("redis+unix://{}", socket_path.display()),
-            }
-        }
-    }
-
-    impl Drop for TestRedis {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            std::fs::remove_dir_all(&self.dir).ok();
-        }
-    }
-
-    #[test]
-    fn live_put_then_get_round_trips() {
-        let server = TestRedis::start();
-        let mut client = ShortMemoryClient::open(&server.addr).unwrap();
-
-        let entry = ShortEntry::new(
-            ShortEntryType::Short,
-            "namespace:key1".to_string(),
-            "agent:pi".to_string(),
-            "cached content".to_string(),
-        );
-        let key = short_key("namespace", "key1");
-        client.put(&key, &entry).unwrap();
-
-        let fetched = client.get(&key).unwrap().unwrap();
-        assert_eq!(fetched.content, "cached content");
-    }
-
-    #[test]
-    fn live_delete_and_exists() {
-        let server = TestRedis::start();
-        let mut client = ShortMemoryClient::open(&server.addr).unwrap();
-
-        let entry = ShortEntry::new(
-            ShortEntryType::Meta,
-            "k".to_string(),
-            "agent:pi".to_string(),
-            "c".to_string(),
-        );
-        let key = meta_key("k");
-        client.put(&key, &entry).unwrap();
-        assert!(client.exists(&key).unwrap());
-
-        assert!(client.delete(&key).unwrap());
-        assert!(!client.exists(&key).unwrap());
-        assert!(client.get(&key).unwrap().is_none());
-    }
-
-    #[test]
-    fn live_ttl_entry_expires() {
-        let server = TestRedis::start();
-        let mut client = ShortMemoryClient::open(&server.addr).unwrap();
-
-        let mut entry = ShortEntry::new(
-            ShortEntryType::Result,
-            "r1".to_string(),
-            "agent:pi".to_string(),
-            "temporary".to_string(),
-        );
-        entry.ttl_seconds = Some(1);
-        let key = result_key("r1");
-        client.put(&key, &entry).unwrap();
-        assert!(client.exists(&key).unwrap());
-
-        std::thread::sleep(Duration::from_millis(1200));
-        assert!(!client.exists(&key).unwrap());
-    }
-
-    #[test]
-    fn live_cleanup_oldest_first_keeps_only_newest_entries() {
-        let server = TestRedis::start();
-        let mut client = ShortMemoryClient::open(&server.addr).unwrap();
-
-        let timestamps = [
-            "2026-01-01T00:00:00Z",
-            "2026-01-02T00:00:00Z",
-            "2026-01-03T00:00:00Z",
-            "2026-01-04T00:00:00Z",
-            "2026-01-05T00:00:00Z",
-        ];
-        for (i, ts) in timestamps.iter().enumerate() {
-            let mut entry = ShortEntry::new(
-                ShortEntryType::Short,
-                format!("cleanup:{i}"),
-                "agent:pi".to_string(),
-                "c".to_string(),
-            );
-            entry.created_at = ts.to_string();
-            let key = short_key("cleanup", &i.to_string());
-            client.put(&key, &entry).unwrap();
-        }
-
-        let removed = client
-            .cleanup_oldest_first("MMU:V1:SHORT:cleanup:*", 2)
-            .unwrap();
-        assert_eq!(removed.len(), 3);
-
-        assert!(!client.exists(&short_key("cleanup", "0")).unwrap());
-        assert!(!client.exists(&short_key("cleanup", "1")).unwrap());
-        assert!(!client.exists(&short_key("cleanup", "2")).unwrap());
-        assert!(client.exists(&short_key("cleanup", "3")).unwrap());
-        assert!(client.exists(&short_key("cleanup", "4")).unwrap());
-    }
-
-    #[test]
-    fn live_scan_keys_and_memory_stats() {
-        let server = TestRedis::start();
-        let mut client = ShortMemoryClient::open(&server.addr).unwrap();
-
-        for i in 0..3 {
-            let entry = ShortEntry::new(
-                ShortEntryType::Short,
-                format!("scan:{i}"),
-                "agent:pi".to_string(),
-                "c".to_string(),
-            );
-            client
-                .put(&short_key("scanns", &i.to_string()), &entry)
-                .unwrap();
-        }
-
-        let keys = client.scan_keys("MMU:V1:SHORT:scanns:*").unwrap();
-        assert_eq!(keys.len(), 3);
-
-        let stats = client.memory_stats().unwrap();
-        assert!(stats.used_memory_bytes.is_some());
-        assert_eq!(stats.maxmemory_policy.as_deref(), Some("allkeys-lru"));
-    }
-
-    #[test]
-    fn live_client_queries_identity_configuration() {
-        let server = TestRedis::start();
-        let mut client = ShortMemoryClient::open(&server.addr).unwrap();
-        assert_eq!(client.ping().unwrap(), "PONG");
-        assert_eq!(client.config_get("port").unwrap().as_deref(), Some("0"));
-        assert_eq!(
-            client.config_get("databases").unwrap().as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            client.config_get("unixsocket").unwrap().as_deref(),
-            Some(server.addr.strip_prefix("redis+unix://").unwrap())
-        );
-    }
-
-    #[test]
-    fn live_unix_socket_instances_do_not_share_keys() {
-        let first = TestRedis::start();
-        let second = TestRedis::start();
-        let mut first_client = ShortMemoryClient::open(&first.addr).unwrap();
-        let mut second_client = ShortMemoryClient::open(&second.addr).unwrap();
-        let entry = ShortEntry::new(
-            ShortEntryType::Short,
-            "isolated:key".to_string(),
-            "agent:test".to_string(),
-            "private".to_string(),
-        );
-        let key = short_key("isolated", "key");
-        first_client.put(&key, &entry).unwrap();
-        assert!(first_client.get(&key).unwrap().is_some());
-        assert!(second_client.get(&key).unwrap().is_none());
-    }
-}
+mod tests;
