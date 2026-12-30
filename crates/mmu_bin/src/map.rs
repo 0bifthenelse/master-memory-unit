@@ -5,7 +5,7 @@ use crate::render::{fg, AMBER_ACTIVITY_DIM, CYAN, FRAME, GREEN, LANE_IDLE, MUTED
 use crate::text::{format_compact_quantity, put_cell, truncate_cells};
 use crate::tui::topology::{DisplayTopology, Side};
 use crate::tui::TuiApp;
-use mmu_core::{ActivityEventType, DEFAULT_MEMORY_ROOT};
+use mmu_core::ActivityEventType;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use std::time::Instant;
@@ -325,7 +325,7 @@ pub(crate) fn render_core_at(
     buf: &mut ratatui::buffer::Buffer,
     clip: Rect,
     core: Rect,
-    _app: &TuiApp,
+    app: &TuiApp,
     blink: BlinkPhase,
     tc: bool,
 ) {
@@ -419,20 +419,6 @@ pub(crate) fn render_core_at(
 
         // Row 3: output stem
         put_cell(buf, clip, mid, start_y + 3, "│", cyan_style);
-
-        // Root label below output
-        let root_label = DEFAULT_MEMORY_ROOT;
-        let lx = mid.saturating_sub(root_label.len() as u16 / 2);
-        for (ci, ch) in root_label.chars().enumerate() {
-            put_cell(
-                buf,
-                clip,
-                lx + ci as u16,
-                start_y + 5,
-                &ch.to_string(),
-                muted_style,
-            );
-        }
     } else {
         // Compact core (5 rows, 9 cols) for Wide or Compact mode
         let start_x = cx.saturating_sub(4);
@@ -478,19 +464,23 @@ pub(crate) fn render_core_at(
 
         // Row 3: output
         put_cell(buf, clip, cx, start_y + 3, "│", cyan_style);
+    }
 
-        // Root label
-        let root_label = DEFAULT_MEMORY_ROOT;
-        let lx = cx.saturating_sub(root_label.len() as u16 / 2);
-        for (ci, ch) in root_label.chars().enumerate() {
-            put_cell(
-                buf,
-                clip,
-                lx + ci as u16,
-                start_y + 5,
-                &ch.to_string(),
-                muted_style,
-            );
-        }
+    let root_label = app.store.root().display().to_string();
+    let label_x = cx.saturating_sub(root_label.chars().count() as u16 / 2);
+    let label_y = if ch >= 7 {
+        core.y
+    } else {
+        cy.saturating_sub(2)
+    } + 5;
+    for (ci, ch) in root_label.chars().enumerate() {
+        put_cell(
+            buf,
+            clip,
+            label_x + ci as u16,
+            label_y,
+            &ch.to_string(),
+            muted_style,
+        );
     }
 }

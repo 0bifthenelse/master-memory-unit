@@ -1,6 +1,8 @@
 use crate::record::now_rfc3339;
 use redis::{Commands, RedisError};
 
+pub mod dedicated;
+
 pub const KEY_VERSION: &str = "V1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -352,7 +354,7 @@ mod tests {
             // to a second concurrent test before the first test's
             // redis-server finished binding it. The readiness check could pass
             // against the wrong instance because it only verifies that some server answers.
-            // This also matches the production Redis config (unit/config/REDIS_CONF), which is
+            // This also matches the production Redis config (config/redis.conf), which is
             // unix-socket-only.
             let socket_path = dir.join("REDIS.SOCK");
             let config_path = dir.join("redis.conf");

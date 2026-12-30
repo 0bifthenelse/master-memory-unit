@@ -39,6 +39,7 @@ stat -c '%U %a' /master/memory   # your user name and 700
 ## Rules
 - Record files, `INDEX`, `SEARCH_INDEX`, lock files and Redis keys change only with a migration and the owner's approval.
 - Each path passes `confine_to_root`. `unit`, `internal` and `trash` are reserved.
+- Redis is a private instance on a Unix socket, without a network port. The service manager starts it, a server never does.
 - Names are lowercase with a real extension. Exceptions: `Cargo.toml`, `Cargo.lock`, `README.md`, `SKILL.md`.
 - A Rust file has 600 lines at most and one subject.
 - Never commit programs, memory records, Redis dumps, client settings, tokens, host names or home paths.

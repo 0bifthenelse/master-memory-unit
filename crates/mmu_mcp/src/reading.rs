@@ -13,7 +13,7 @@ impl crate::McpHandler {
             "authoritative": true,
             "deterministic": true,
             "ai_used": false,
-            "short_memory_endpoint": std::env::var("MMU_SHORT_REDIS_ADDR").unwrap_or_else(|_| "redis+unix:///run/mmu-stm/REDIS.SOCK".to_string()),
+            "short_memory_endpoint": mmu_core::redis_addr().ok(),
             "last_read": self.last_read.as_json(),
         }))
     }

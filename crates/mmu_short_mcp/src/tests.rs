@@ -31,7 +31,7 @@ impl TestRedis {
         // never collide with another concurrently-running test's
         // instance the way a guessed or even OS-assigned-then-dropped
         // TCP port can. This also matches the real production Redis
-        // config (unit/config/REDIS_CONF), which is unix-socket-only.
+        // config (config/redis.conf), which is unix-socket-only.
         let socket_path = dir.join("REDIS.SOCK");
         let config_path = dir.join("redis.conf");
         {

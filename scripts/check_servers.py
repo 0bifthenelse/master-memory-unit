@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 
-BINARY = sys.argv[1] if len(sys.argv) > 1 else "/master/storage/alpha/repository/master/memory/bin/MASTER_MEMORY_UNIT"
+BINARY = sys.argv[1] if len(sys.argv) > 1 else "target/release/master-memory-unit"
 ITERATIONS = int(sys.argv[2]) if len(sys.argv) > 2 else 30
 WARMUPS = 5
 MIN_RATIO = 5.0

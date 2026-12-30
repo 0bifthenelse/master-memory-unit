@@ -4,7 +4,7 @@ use mmu_core::path_policy::PathPolicy;
 use mmu_core::persistent::MemoryStore;
 use mmu_core::record::MemoryRecord;
 use mmu_core::search::SearchIndex;
-use mmu_core::short_memory::ShortMemoryClient;
+use mmu_core::short_memory::{dedicated::redis_addr, ShortMemoryClient};
 use std::path::Path;
 
 const PROMPT_AGENT: &str = "agent:memory_unit_prompt";
@@ -265,9 +265,9 @@ pub fn execute_command(cmd: &PromptCommand, store: &MemoryStore) -> PromptRespon
             Err(e) => PromptResponse::Error(e.to_string()),
         },
         PromptCommand::CacheStats => {
-            let addr = std::env::var("MMU_SHORT_REDIS_ADDR")
-                .unwrap_or_else(|_| "redis+unix:///run/mmu-stm/REDIS.SOCK".to_string());
-            match ShortMemoryClient::open(&addr) {
+            let client = redis_addr()
+                .and_then(|addr| ShortMemoryClient::open(&addr).map_err(|e| e.to_string()));
+            match client {
                 Ok(mut redis) => match redis.memory_stats() {
                     Ok(stats) => {
                         let key_count = redis

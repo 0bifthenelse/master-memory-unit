@@ -187,7 +187,7 @@ fn rebuild_indexes_recursive(
             continue;
         }
         // Like regenerate_index: directories with non-canonical names (e.g. a
-        // nested store such as `ccunit-remote`) are not namespaces here.
+        // nested store) are not namespaces here.
         if !mmu_core::is_valid_dir_name(&name) || !mmu_core::is_singular_name(&name) {
             continue;
         }

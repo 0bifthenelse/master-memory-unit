@@ -52,7 +52,7 @@ Do not configure an idle timeout. The client keeps each server for the full sess
 | Variable | Meaning |
 |---|---|
 | `MMU_ROOT` | Folder of the lasting memory. Default: `/master/memory` |
-| `MMU_SHORT_REDIS_ADDR` | Address of the private Redis: `redis+unix://` and the full path of the socket |
+| `MMU_SHORT_REDIS_ADDR` | Address of the private Redis: `redis+unix://` and the full path of the socket. Default: `$XDG_RUNTIME_DIR/master-memory/redis.sock` |
 
 ## Paths
 
@@ -175,6 +175,7 @@ The second line contains the message.
 | `RECORD_TOO_LARGE` | The text has more than 500 tokens | Write a shorter text |
 | `SEARCH_INDEX_BUSY` | A write is still active after 5 seconds | Send the call again |
 | `DEDICATED_REDIS_REQUIRED` | The address is not a private Redis on a Unix socket | Correct `MMU_SHORT_REDIS_ADDR` |
+| `SHORT_MEMORY_UNAVAILABLE` | No Redis answers on the socket | Start the Redis service |
 
 ## Problems
 

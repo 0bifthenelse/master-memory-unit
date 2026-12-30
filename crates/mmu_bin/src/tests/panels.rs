@@ -1,10 +1,10 @@
 use crate::panels::build_inspector_lines;
 use crate::tui::inspector::InspectorFacts;
-use mmu_core::DEFAULT_MEMORY_ROOT;
 use ratatui::backend::TestBackend;
 use ratatui::layout::Rect;
 use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Terminal;
+use std::path::Path;
 
 #[test]
 fn inspector_lines_are_separate_rows_and_summary_wraps() {
@@ -24,7 +24,7 @@ fn inspector_lines_are_separate_rows_and_summary_wraps() {
         hash_prefix: None,
     };
 
-    let lines = build_inspector_lines(&facts, false);
+    let lines = build_inspector_lines(Path::new("/srv/memory"), &facts, false);
     let line_texts: Vec<String> = lines
         .iter()
         .map(|l| {
@@ -39,7 +39,7 @@ fn inspector_lines_are_separate_rows_and_summary_wraps() {
     assert!(
         line_texts
             .iter()
-            .any(|l| l.contains("path") && l.contains(DEFAULT_MEMORY_ROOT)),
+            .any(|l| l.contains("path") && l.contains("/srv/memory/a/b")),
         "path should appear with the memory root prefix"
     );
     // type should be on its own line

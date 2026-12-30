@@ -1,22 +1,17 @@
 use mmu_core::{ShortEntry, ShortMemoryClient};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 mod admin_feed;
-mod dedicated;
 mod messages;
 mod presence;
 mod tool_defs;
 
 #[cfg(test)]
 mod tests;
-
-use dedicated::{
-    ensure_dedicated_redis, resolve_dedicated_redis_addr, resolve_dedicated_redis_addr_value,
-};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 const SERVER_NAME: &str = "master-memory-unit-imc";
@@ -204,29 +199,16 @@ impl ImcMcpHandler {
         }
     }
 }
-fn run_main_with_io<R: BufRead, W: Write, F>(
-    input: R,
-    output: W,
-    addr: &str,
-    ensure: F,
-) -> io::Result<()>
-where
-    F: FnOnce() -> Result<(), String>,
-{
-    resolve_dedicated_redis_addr_value(addr).map_err(io::Error::other)?;
-    ensure().map_err(io::Error::other)?;
-    let mut handler = ImcMcpHandler::new(addr).map_err(io::Error::other)?;
-    mmu_core::rpc::serve_stdio(input, output, &mut |method, params| {
-        handler.handle_request(method, params)
-    })
-}
-
 fn main() -> io::Result<()> {
     if mmu_core::rpc::print_version(SERVER_NAME, SERVER_VERSION) {
         return Ok(());
     }
-    let addr = resolve_dedicated_redis_addr().map_err(io::Error::other)?;
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    run_main_with_io(stdin.lock(), stdout.lock(), &addr, ensure_dedicated_redis)
+    let addr = mmu_core::redis_addr().map_err(io::Error::other)?;
+    mmu_core::verify_dedicated(&addr).map_err(io::Error::other)?;
+    let mut handler = ImcMcpHandler::new(&addr).map_err(io::Error::other)?;
+    mmu_core::rpc::serve_stdio(
+        io::stdin().lock(),
+        io::stdout().lock(),
+        &mut |method, params| handler.handle_request(method, params),
+    )
 }

@@ -1,21 +1,19 @@
 use crate::prompt_exec::execute_command;
 use crate::prompt_grammar::{parse_prompt_line, PromptCommand};
-use mmu_core::{MemoryStore, DEFAULT_MEMORY_ROOT};
-use std::env;
+use mmu_core::{memory_root, MemoryStore};
 use std::io::{BufRead, Write};
 
 // ── Main TUI loop ────────────────────────────────────────────────────────
-
-pub(crate) fn memory_root() -> String {
-    env::var("MMU_ROOT").unwrap_or_else(|_| DEFAULT_MEMORY_ROOT.to_string())
-}
 
 pub(crate) fn open_store_or_exit() -> MemoryStore {
     let root = memory_root();
     match MemoryStore::open(&root) {
         Ok(store) => store,
         Err(e) => {
-            eprintln!("error: cannot open the memory folder {root}: {e}");
+            eprintln!(
+                "error: cannot open the memory folder {}: {e}",
+                root.display()
+            );
             std::process::exit(1);
         }
     }

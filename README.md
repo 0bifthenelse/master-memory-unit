@@ -17,3 +17,7 @@ sudo install -d -m 700 -o "$(id -un)" -g "$(id -gn)" /master/memory
 Only your user can read and write there. Start the programs as this user, without `sudo`.
 
 To use another folder, set `MMU_ROOT` to its full path.
+
+## License
+
+[Apache 2.0](license.txt). Made by Core Control Unit, [www.ccunit.net](https://www.ccunit.net).

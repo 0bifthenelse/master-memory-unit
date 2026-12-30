@@ -11,6 +11,7 @@ members = [
 [workspace.package]
 version = "0.1.1"
 edition = "2021"
+license = "Apache-2.0"
 
 [workspace.dependencies]
 thiserror = "1.0"

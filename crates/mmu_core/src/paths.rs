@@ -1,7 +1,15 @@
 use std::path::{Component, Path, PathBuf};
 
 /// Memory root when `MMU_ROOT` is not set. README.md gives the command that creates it.
-pub const DEFAULT_MEMORY_ROOT: &str = "/master/memory";
+const DEFAULT_MEMORY_ROOT: &str = "/master/memory";
+
+/// Folder of the lasting memory: `MMU_ROOT`, else the default.
+pub fn memory_root() -> PathBuf {
+    match std::env::var_os("MMU_ROOT") {
+        Some(root) if !root.is_empty() => root.into(),
+        _ => DEFAULT_MEMORY_ROOT.into(),
+    }
+}
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum PathError {

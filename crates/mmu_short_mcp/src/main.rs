@@ -1,9 +1,8 @@
 use mmu_core::{
     ActivityEventType, ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy,
-    SearchIndex, SearchSnapshot, ShortMemoryClient, DEFAULT_MEMORY_ROOT,
+    SearchIndex, SearchSnapshot, ShortMemoryClient,
 };
 use serde_json::{json, Value};
-use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
@@ -13,17 +12,12 @@ use std::time::{Duration, Instant};
 use std::path::Path;
 
 mod context_packs;
-mod dedicated;
 mod entries;
 mod promoting;
 mod tool_defs;
 
 #[cfg(test)]
 mod tests;
-
-use dedicated::{
-    ensure_dedicated_redis, resolve_dedicated_redis_addr, resolve_dedicated_redis_addr_value,
-};
 
 #[cfg(test)]
 static CANONICAL_SEARCH_TREE_WALKS: Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
@@ -312,18 +306,13 @@ fn short_activity_for_success(
     }
 }
 
-fn run_main_with_io<R: BufRead, W: Write, F>(
-    input: R,
-    output: W,
+fn run_main_with_io(
+    input: impl BufRead,
+    output: impl Write,
     addr: &str,
     memory_root: impl Into<std::path::PathBuf>,
-    ensure: F,
-) -> io::Result<()>
-where
-    F: FnOnce() -> Result<(), String>,
-{
-    resolve_dedicated_redis_addr_value(addr).map_err(io::Error::other)?;
-    ensure().map_err(io::Error::other)?;
+) -> io::Result<()> {
+    mmu_core::verify_dedicated(addr).map_err(io::Error::other)?;
     let mut handler = ShortMcpHandler::new(addr, memory_root).map_err(io::Error::other)?;
     mmu_core::rpc::serve_stdio(input, output, &mut |method, params| {
         handler.handle_request(method, params)
@@ -334,15 +323,11 @@ fn main() -> io::Result<()> {
     if mmu_core::rpc::print_version(SERVER_NAME, SERVER_VERSION) {
         return Ok(());
     }
-    let addr = resolve_dedicated_redis_addr().map_err(io::Error::other)?;
-    let memory_root = env::var("MMU_ROOT").unwrap_or_else(|_| DEFAULT_MEMORY_ROOT.to_string());
-    let stdin = io::stdin();
-    let stdout = io::stdout();
+    let addr = mmu_core::redis_addr().map_err(io::Error::other)?;
     run_main_with_io(
-        stdin.lock(),
-        stdout.lock(),
+        io::stdin().lock(),
+        io::stdout().lock(),
         &addr,
-        memory_root,
-        ensure_dedicated_redis,
+        mmu_core::memory_root(),
     )
 }

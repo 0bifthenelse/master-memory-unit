@@ -1,5 +1,6 @@
 use super::*;
 use mmu_core::{short_key, ShortEntry, ShortEntryType, ShortMemoryClient};
+use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};

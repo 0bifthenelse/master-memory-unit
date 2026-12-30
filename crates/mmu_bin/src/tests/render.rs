@@ -1,9 +1,13 @@
 use super::*;
 use crate::activity;
 use crate::terminal::InputMode;
-use mmu_core::{ActivityEvent, ActivityEventType, DEFAULT_MEMORY_ROOT};
+use mmu_core::{ActivityEvent, ActivityEventType};
 use std::path::Path;
 use std::time::Instant;
+
+fn root_text(app: &TuiApp) -> String {
+    app.store.root().display().to_string()
+}
 
 #[test]
 fn narrow_layout_shows_single_pane() {
@@ -12,7 +16,7 @@ fn narrow_layout_shows_single_pane() {
     let text = render_text(&mut app, 80, 24, &InputMode::Normal, true);
     // At 80x24, compact layout shows compact center core + groups
     assert!(
-        text.contains(DEFAULT_MEMORY_ROOT) || text.contains("dirs"),
+        text.contains(&root_text(&app)) || text.contains("dirs"),
         "narrow layout should show compact root or stats"
     );
     // No panic
@@ -86,7 +90,7 @@ fn reference_composition_has_core_and_radial_elements() {
     let text = render_text(&mut app, 156, 49, &InputMode::Normal, true);
     // Lowercase root label
     assert!(
-        text.contains(DEFAULT_MEMORY_ROOT),
+        text.contains(&root_text(&app)),
         "should show lowercase root label"
     );
     // Frame title (MEMORY MAP instead of letter-spaced)
@@ -114,7 +118,7 @@ fn responsive_sizes_do_not_panic() {
         "156x49 should show MEMORY MAP"
     );
     assert!(
-        text120.contains(DEFAULT_MEMORY_ROOT),
+        text120.contains(&root_text(&app120)),
         "156x49 should show root label"
     );
 

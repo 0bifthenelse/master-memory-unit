@@ -19,9 +19,7 @@ use crate::arguments::canonicalize_path_args;
 use crate::last_read::LastReadTracker;
 use crate::searching::SearchState;
 use mmu_core::rpc::serve_stdio;
-use mmu_core::{
-    ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy, DEFAULT_MEMORY_ROOT,
-};
+use mmu_core::{ActivityPublisher, ActivityScope, MemoryStore, OpIdGen, PathPolicy};
 use serde_json::{json, Value};
 use std::env;
 use std::io;
@@ -158,11 +156,14 @@ fn main() -> io::Result<()> {
     if mmu_core::rpc::print_version(SERVER_NAME, SERVER_VERSION) {
         return Ok(());
     }
-    let root = env::var("MMU_ROOT").unwrap_or_else(|_| DEFAULT_MEMORY_ROOT.to_string());
+    let root = mmu_core::memory_root();
     let mut handler = match McpHandler::new(&root) {
         Ok(handler) => handler,
         Err(error) => {
-            eprintln!("error: cannot open the memory folder {root}: {error}");
+            eprintln!(
+                "error: cannot open the memory folder {}: {error}",
+                root.display()
+            );
             std::process::exit(1);
         }
     };

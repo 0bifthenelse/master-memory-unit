@@ -5,11 +5,11 @@ use crate::text::{format_compact_quantity, put_cell, truncate_cells};
 use crate::tui::inspector::{format_detail, InspectorFacts};
 use crate::tui::topology::Side;
 use crate::tui::TuiApp;
-use mmu_core::DEFAULT_MEMORY_ROOT;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
+use std::path::Path;
 
 // ── Panel routing ────────────────────────────────────────────────────────
 pub(crate) fn render_panels(
@@ -44,7 +44,7 @@ fn render_inspector(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp, tc
             hash_prefix: None,
         });
 
-    let lines = build_inspector_lines(&facts, tc);
+    let lines = build_inspector_lines(app.store.root(), &facts, tc);
     let para = Paragraph::new(lines).wrap(Wrap { trim: false });
 
     let block = Block::default()
@@ -57,7 +57,11 @@ fn render_inspector(frame: &mut ratatui::Frame<'_>, area: Rect, app: &TuiApp, tc
 }
 
 #[allow(clippy::vec_init_then_push)]
-pub(crate) fn build_inspector_lines(facts: &InspectorFacts, tc: bool) -> Vec<Line<'static>> {
+pub(crate) fn build_inspector_lines(
+    root: &Path,
+    facts: &InspectorFacts,
+    tc: bool,
+) -> Vec<Line<'static>> {
     let label_c = fg(MUTED, tc);
     let value_c = fg(TEXT, tc);
     let green_c = fg(GREEN, tc);
@@ -68,7 +72,7 @@ pub(crate) fn build_inspector_lines(facts: &InspectorFacts, tc: bool) -> Vec<Lin
     let abs_path = if facts.path.is_empty() || facts.path == "(none)" {
         facts.path.clone()
     } else {
-        format!("{DEFAULT_MEMORY_ROOT}/{}", facts.path)
+        root.join(&facts.path).display().to_string()
     };
 
     let mut add_field = |label: &'static str, value: String, value_color: Color| {

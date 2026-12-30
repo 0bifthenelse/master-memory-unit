@@ -26,8 +26,8 @@ pub use path_policy::{
 };
 pub use paths::{
     canonical_case, canonicalize_memory_path, confine_to_root, is_singular_name, is_valid_dir_name,
-    is_valid_file_name, resolve_input_path, singularize_name, suggest_memory_path,
-    validate_relative_path, PathError, DEFAULT_MEMORY_ROOT,
+    is_valid_file_name, memory_root, resolve_input_path, singularize_name, suggest_memory_path,
+    validate_relative_path, PathError,
 };
 pub use persistent::journal::{append_journal_entry, history_for_path, read_journal, JournalEntry};
 pub use persistent::locks::{recover_abandoned_locks, RecordLock};
@@ -36,6 +36,7 @@ pub use record::{
     normalize_tags, validate_task_fields, MemoryRecord, RecordError, MAX_RECORD_TOKENS,
 };
 pub use search::{PathMeta, SearchHit, SearchIndex, SearchResults, SearchSnapshot};
+pub use short_memory::dedicated::{redis_addr, verify_dedicated};
 pub use short_memory::{
     lock_key, meta_key, pack_key, result_key, session_key, short_key, ShortEntry, ShortEntryType,
     ShortMemoryClient, ShortMemoryStats,
