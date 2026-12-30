@@ -1,7 +1,6 @@
 .pi
 graphify-out
 **/INDEX
-/bin/
 /target/
 **/__pycache__/
 *.py[cod]

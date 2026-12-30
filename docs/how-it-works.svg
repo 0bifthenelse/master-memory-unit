@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 290" role="img" aria-labelledby="title">
+  <title id="title">On Monday, agent A saves how you deploy. The fact is a text file on your disk. On Tuesday, agent B finds it.</title>
+  <style>
+    text { font: 24px "Fira Sans", "Segoe UI", system-ui, sans-serif; fill: #dce8e3 }
+    .head { font-size: 20px; font-weight: 600 }
+    .code { font: 18px "Fira Code", ui-monospace, Menlo, Consolas, monospace }
+    .soft { font-size: 19px; fill: #8aa79c }
+    .cyan { fill: #63d7ed } .orange { fill: #ff7d27 } .green { fill: #78b886 }
+    .answer { font-size: 28px; font-weight: 600 }
+  </style>
+  <path d="M20 0H960V270L940 290H0V20Z" fill="#080d10"/>
+  <g fill="#0d161a" stroke-width="2">
+    <path d="M40 36H282V238L266 254H24V52Z" stroke="#63d7ed"/>
+    <path d="M375 36H601V238L585 254H359V52Z" stroke="#ff7d27"/>
+    <path d="M694 36H936V238L920 254H678V52Z" stroke="#78b886"/>
+  </g>
+  <path d="M292 154H348M339 146L348 154L339 162M611 154H667M658 146L667 154L658 162" fill="none" stroke="#8aa79c" stroke-width="2"/>
+  <text class="soft" x="320" y="136" text-anchor="middle">save</text>
+  <text class="soft" x="639" y="136" text-anchor="middle">find</text>
+  <text class="head cyan" x="46" y="78">Monday, agent A</text>
+  <text x="46" y="136">"We deploy with</text>
+  <text x="46" y="168">make ship."</text>
+  <text class="soft" x="46" y="226">Session ends</text>
+  <text class="head orange" x="381" y="78">Your disk</text>
+  <text class="code" x="381" y="136">project/shop/</text>
+  <text class="code" x="381" y="164">DEPLOY</text>
+  <text class="soft" x="381" y="226">One plain text file</text>
+  <text class="head green" x="700" y="78">Tuesday, agent B</text>
+  <text x="700" y="136">"How do we</text>
+  <text x="700" y="168">deploy?"</text>
+  <text class="code answer green" x="700" y="228">make ship</text>
+</svg>
